@@ -1,0 +1,336 @@
+//! Turns what the user picked into one local URL the player can open.
+
+use crate::db::SharedDb;
+use crate::error::Result;
+use crate::link::{parse_link, Link};
+use crate::server::{HttpSource, StreamEntry, StreamServer};
+use crate::cinema::{imdb_id, is_cinema, split_episode};
+use crate::opensubs::{self, Listing};
+use crate::subtitles::{readable_name, Cue, CuePage, Scan, SubTrack};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use crate::torrent::TorrentEngine;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::OnceCell;
+
+/// What the Player screen needs to start.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StreamHandle {
+    pub url: String,
+    pub resume_s: f64,
+    /// Pass to `close_stream` when the player is done.
+    pub stream_id: String,
+}
+
+/// A version of a stream whose sound a browser can play.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AudioFallback {
+    /// Add `?start=<seconds>` to begin later in the video.
+    pub url: String,
+    pub duration: f64,
+    /// Milliseconds to add to the sound delay so it matches the picture as the file intends.
+    pub skew_ms: i32,
+}
+
+pub struct Playback {
+    server: StreamServer,
+    torrents: OnceCell<TorrentEngine>,
+    download_dir: PathBuf,
+    db: SharedDb,
+    scans: Mutex<HashMap<String, Arc<Scan>>>,
+    /// Movie and show streams: the title and episode they play, to look up outside subtitles.
+    titles: Mutex<HashMap<String, (u32, u32)>>,
+    /// Outside subtitle lists and downloaded cues, by stream and by file address.
+    listings: Mutex<HashMap<String, Vec<Listing>>>,
+    downloaded: Mutex<HashMap<String, Arc<Vec<Cue>>>>,
+    /// Which stored video each open stream uses, and how many streams use it.
+    stream_video: Mutex<HashMap<String, usize>>,
+    video_users: Mutex<HashMap<usize, usize>>,
+}
+
+impl Playback {
+    pub async fn start(db: SharedDb, download_dir: PathBuf) -> Result<Self> {
+        Ok(Self { server: StreamServer::start().await?, torrents: OnceCell::new(), download_dir, db, scans: Mutex::default(), titles: Mutex::default(), listings: Mutex::default(), downloaded: Mutex::default(), stream_video: Mutex::default(), video_users: Mutex::default() })
+    }
+
+    /// Opens a pasted magnet or URL for one episode. The torrent engine starts on first use.
+    pub async fn open_stream(&self, anime_id: u32, episode: u32, input: &str) -> Result<StreamHandle> {
+        let entry = match parse_link(input)? {
+            Link::Url(url) => self.server.add(Arc::new(HttpSource::new(&url).await?)),
+            Link::Magnet(magnet) if self.saved_copy(&magnet).await.is_some() => {
+                // Watched and saved before: play the file from disk, with no torrent to start.
+                let source = self.saved_copy(&magnet).await.expect("checked above");
+                self.server.add(Arc::new(source))
+            }
+            Link::Magnet(magnet) => {
+                let engine = self.torrents.get_or_try_init(|| TorrentEngine::start(&self.download_dir)).await?;
+                let source = engine.add_magnet(&magnet).await?;
+                let video = source.torrent_id();
+                let entry = self.server.add(Arc::new(source));
+                self.stream_video.lock().unwrap_or_else(|e| e.into_inner()).insert(entry.id.clone(), video);
+                *self.video_users.lock().unwrap_or_else(|e| e.into_inner()).entry(video).or_insert(0) += 1;
+                entry
+            }
+        };
+        let resume_s = self.db.lock().unwrap_or_else(|e| e.into_inner()).resume_position(anime_id, episode)?;
+        let StreamEntry { id, url } = entry;
+        if is_cinema(anime_id) {
+            self.titles.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), (anime_id, episode));
+        }
+        Ok(StreamHandle { url, resume_s, stream_id: id })
+    }
+
+    /// The saved file of a video that was downloaded in full earlier, when it is still there.
+    async fn saved_copy(&self, magnet: &str) -> Option<crate::server::FileSource> {
+        let key = crate::torrent::local_key(magnet)?;
+        let saved = self.db.lock().unwrap_or_else(|e| e.into_inner()).setting(&key).ok().flatten()?;
+        let (len, path) = saved.split_once('|')?;
+        let source = crate::server::FileSource::new(std::path::Path::new(path)).await.ok()?;
+        (crate::server::StreamSource::len(&source) == len.parse::<u64>().ok()?).then_some(source)
+    }
+
+    /// The subtitle scan of a stream. It starts the first time the player asks, and only for mkv videos.
+    fn scan(&self, stream_id: &str) -> Option<Arc<Scan>> {
+        let mut scans = self.scans.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(scan) = scans.get(stream_id) {
+            return Some(scan.clone());
+        }
+        let source = self.server.get(stream_id).filter(|s| s.content_type().contains("matroska"))?;
+        let scan = Scan::start(source);
+        scans.insert(stream_id.to_string(), scan.clone());
+        Some(scan)
+    }
+
+    /// Subtitle tracks for a stream: the ones inside the video, then (for movies and shows) outside ones.
+    pub async fn subtitle_tracks(&self, stream_id: &str) -> Vec<SubTrack> {
+        let mut tracks = self.scan(stream_id).map(|s| s.tracks()).unwrap_or_default();
+        for (i, l) in self.outside(stream_id).await.iter().enumerate() {
+            let name = readable_name(None, &l.language);
+            tracks.push(SubTrack { id: opensubs::FIRST_ID + i as u64, language: l.language.clone(), name });
+        }
+        tracks
+    }
+
+    /// Tells the subtitle scan where the player is, so the lines there are read first.
+    pub fn subtitle_focus(&self, stream_id: &str, seconds: f64) {
+        if let Some(scan) = self.scan(stream_id) {
+            scan.focus(seconds);
+        }
+    }
+
+    /// Cues of one track from index `from`, to show in the player.
+    pub async fn subtitle_cues(&self, stream_id: &str, track: u64, from: usize) -> CuePage {
+        if track < opensubs::FIRST_ID {
+            return self.scan(stream_id).map(|s| s.cues(track, from)).unwrap_or(CuePage { cues: Vec::new(), done: true });
+        }
+        let listing = self.outside(stream_id).await.get((track - opensubs::FIRST_ID) as usize).cloned();
+        let Some(listing) = listing else { return CuePage { cues: Vec::new(), done: true } };
+        let cached = self.downloaded.lock().unwrap_or_else(|e| e.into_inner()).get(&listing.url).cloned();
+        let all = match cached {
+            Some(all) => all,
+            None => {
+                let all = Arc::new(opensubs::fetch(&listing.url).await.unwrap_or_default());
+                self.downloaded.lock().unwrap_or_else(|e| e.into_inner()).insert(listing.url.clone(), all.clone());
+                all
+            }
+        };
+        CuePage { cues: all.iter().skip(from).cloned().collect(), done: true }
+    }
+
+    /// Outside subtitles for a stream, looked up once. Empty on failure or for anime.
+    async fn outside(&self, stream_id: &str) -> Vec<Listing> {
+        if let Some(found) = self.listings.lock().unwrap_or_else(|e| e.into_inner()).get(stream_id) {
+            return found.clone();
+        }
+        let title = self.titles.lock().unwrap_or_else(|e| e.into_inner()).get(stream_id).copied();
+        let Some((id, number)) = title else { return Vec::new() };
+        let (season, episode) = split_episode(number);
+        let found = opensubs::list(&imdb_id(id), season, episode).await.unwrap_or_default();
+        self.listings.lock().unwrap_or_else(|e| e.into_inner()).insert(stream_id.to_string(), found.clone());
+        found
+    }
+
+    /// Plays the stream with its sound converted to AAC. Needs ffmpeg.
+    pub async fn audio_fallback(&self, stream_id: &str) -> Result<AudioFallback> {
+        use crate::error::{CoreError, ErrorKind};
+        if !crate::server::transcode::available().await {
+            return Err(CoreError::new(ErrorKind::NotFound, "Sound conversion needs ffmpeg, which was not found"));
+        }
+        let port = self.server.port();
+        let duration = crate::server::transcode::duration(&format!("http://127.0.0.1:{port}/stream/{stream_id}")).await;
+        let duration = duration.ok_or_else(|| CoreError::new(ErrorKind::Invalid, "Could not read the length of this video"))?;
+        let skew_ms = crate::server::transcode::skew_ms(&format!("http://127.0.0.1:{port}/stream/{stream_id}")).await;
+        Ok(AudioFallback { url: format!("http://127.0.0.1:{port}/audio/{stream_id}"), duration, skew_ms })
+    }
+
+    /// Opening and ending times marked inside the video file itself. Empty when the file has no such chapters.
+    pub async fn file_skip(&self, stream_id: &str) -> crate::SkipTimes {
+        let chapters = crate::chapters::from_file(&format!("http://127.0.0.1:{}/stream/{stream_id}", self.server.port())).await;
+        // Without chapters, the lines styled "OP" and "ED" in the subtitles mark the songs.
+        let styled = self.scan(stream_id).map(|s| s.marks()).unwrap_or_default();
+        crate::SkipTimes { intro: chapters.intro.or(styled.intro), outro: chapters.outro.or(styled.outro) }
+    }
+
+    /// Where the converted stream really starts when asked to begin at `at` seconds.
+    pub async fn audio_start(&self, stream_id: &str, at: f64) -> f64 {
+        crate::server::transcode::start_near(&format!("http://127.0.0.1:{}/stream/{stream_id}", self.server.port()), at).await
+    }
+
+    /// Stops a stream. With `delete_files`, the downloaded video is deleted too once nothing else uses it.
+    pub async fn close_stream(&self, stream_id: &str, delete_files: bool) {
+        self.scans.lock().unwrap_or_else(|e| e.into_inner()).remove(stream_id);
+        self.titles.lock().unwrap_or_else(|e| e.into_inner()).remove(stream_id);
+        self.listings.lock().unwrap_or_else(|e| e.into_inner()).remove(stream_id);
+        // A video that finished downloading is remembered, so the next visit starts at once.
+        if let Some((key, path)) = self.server.get(stream_id).and_then(|s| s.finished_file()) {
+            let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if len > 0 {
+                let _ = self.db.lock().unwrap_or_else(|e| e.into_inner()).set_setting(&key, &format!("{len}|{}", path.display()));
+            }
+        }
+        self.server.remove(stream_id);
+
+        let video = self.stream_video.lock().unwrap_or_else(|e| e.into_inner()).remove(stream_id);
+        let Some(video) = video else { return };
+        let left = {
+            let mut users = self.video_users.lock().unwrap_or_else(|e| e.into_inner());
+            let n = users.entry(video).or_insert(1);
+            *n = n.saturating_sub(1);
+            *n
+        };
+        if delete_files && left == 0 {
+            // Wait a little: the player reopens the same video when it retries or changes mirror.
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            let still_unused = self.video_users.lock().unwrap_or_else(|e| e.into_inner()).get(&video).copied().unwrap_or(0) == 0;
+            if let (true, Some(engine)) = (still_unused, self.torrents.get()) {
+                engine.remove(video).await;
+            }
+        }
+    }
+
+    /// How ready the start of the video is, 0 to 1. `None` when it is always ready.
+    pub fn stream_ready(&self, stream_id: &str) -> Option<f64> {
+        self.server.get(stream_id)?.ready()
+    }
+
+    /// Bytes the app is storing for videos.
+    pub async fn storage_bytes(&self) -> u64 {
+        let dir = self.download_dir.clone();
+        tokio::task::spawn_blocking(move || dir_size(&dir)).await.unwrap_or(0)
+    }
+
+    /// Deletes every stored video that is not playing right now. Returns the bytes left.
+    pub async fn clear_storage(&self) -> u64 {
+        let busy: Vec<usize> = self.video_users.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, n)| **n > 0).map(|(id, _)| *id).collect();
+        if let Some(engine) = self.torrents.get() {
+            for id in engine.ids().into_iter().filter(|id| !busy.contains(id)) {
+                engine.remove(id).await;
+            }
+        }
+        if busy.is_empty() {
+            // Also removes what earlier runs left behind, which the engine does not know about.
+            let dir = self.download_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || empty_dir(&dir)).await;
+        }
+        self.storage_bytes().await
+    }
+}
+
+/// Deletes everything inside `dir`, keeping `dir` itself. A missing folder is fine.
+fn empty_dir(dir: &std::path::Path) {
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    for entry in read.flatten() {
+        let path = entry.path();
+        let _ = match entry.file_type() {
+            Ok(t) if t.is_dir() => std::fs::remove_dir_all(&path),
+            _ => std::fs::remove_file(&path),
+        };
+    }
+}
+
+fn dir_size(dir: &std::path::Path) -> u64 {
+    let Ok(read) = std::fs::read_dir(dir) else { return 0 };
+    read.flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => dir_size(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+    use crate::error::ErrorKind;
+
+    /// UIs spawn these futures on a multi-threaded runtime, so they must be Send.
+    #[allow(dead_code)]
+    fn futures_are_send(p: &Playback) {
+        fn send<T: Send>(_: T) {}
+        send(HttpSource::new("http://x"));
+        send(p.open_stream(1, 1, "x"));
+    }
+
+    async fn playback() -> Playback {
+        Playback::start(Db::in_memory().unwrap().shared(), std::env::temp_dir()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_url_becomes_a_local_stream_with_a_resume_position() {
+        let path = std::env::temp_dir().join(format!("kitsu_{}_play.mkv", std::process::id()));
+        std::fs::write(&path, vec![7u8; 5000]).unwrap();
+        let remote = StreamServer::start().await.unwrap();
+        let remote_url = remote.add_file(&path).await.unwrap().url;
+
+        let p = playback().await;
+        p.db.lock().unwrap().save_progress(4, 2, 300.0, 1440.0, 10).unwrap();
+        let h = p.open_stream(4, 2, &remote_url).await.unwrap();
+        assert!(h.url.starts_with("http://127.0.0.1:"));
+        assert_eq!(h.resume_s, 300.0);
+        let body = reqwest::get(&h.url).await.unwrap().bytes().await.unwrap();
+        assert_eq!(body.len(), 5000);
+
+        p.close_stream(&h.stream_id, false).await;
+        assert_eq!(reqwest::get(&h.url).await.unwrap().status(), 404);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn clearing_storage_removes_leftover_files_and_keeps_the_folder() {
+        let dir = std::env::temp_dir().join(format!("kitsu_{}_clear", std::process::id()));
+        std::fs::create_dir_all(dir.join("show")).unwrap();
+        std::fs::write(dir.join("show").join("a.mkv"), vec![0u8; 2048]).unwrap();
+        std::fs::write(dir.join("b.mkv"), vec![0u8; 100]).unwrap();
+        let p = Playback::start(Db::in_memory().unwrap().shared(), dir.clone()).await.unwrap();
+        assert_eq!(p.storage_bytes().await, 2148);
+        assert_eq!(p.clear_storage().await, 0);
+        assert!(dir.is_dir() && std::fs::read_dir(&dir).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_missing_storage_folder_counts_as_empty() {
+        let p = Playback::start(Db::in_memory().unwrap().shared(), std::env::temp_dir().join("kitsu_never_made")).await.unwrap();
+        assert_eq!(p.storage_bytes().await, 0);
+        assert_eq!(p.clear_storage().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_new_episode_starts_at_zero() {
+        let path = std::env::temp_dir().join(format!("kitsu_{}_play2.mkv", std::process::id()));
+        std::fs::write(&path, vec![1u8; 100]).unwrap();
+        let remote = StreamServer::start().await.unwrap();
+        let url = remote.add_file(&path).await.unwrap().url;
+        assert_eq!(playback().await.open_stream(1, 1, &url).await.unwrap().resume_s, 0.0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn bad_input_is_rejected_before_anything_starts() {
+        let e = playback().await.open_stream(1, 1, "not a link").await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+    }
+}

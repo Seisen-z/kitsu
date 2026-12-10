@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Kitsu Setup</title>
+<style>
+  @font-face { font-family: "Bricolage Grotesque"; font-weight: 600; src: url(fonts/bricolage-grotesque-latin-600-normal.woff2) format("woff2"); }
+  @font-face { font-family: "Bricolage Grotesque"; font-weight: 700; src: url(fonts/bricolage-grotesque-latin-700-normal.woff2) format("woff2"); }
+  @font-face { font-family: "Hanken Grotesk"; font-weight: 400; src: url(fonts/hanken-grotesk-latin-400-normal.woff2) format("woff2"); }
+  @font-face { font-family: "Hanken Grotesk"; font-weight: 500; src: url(fonts/hanken-grotesk-latin-500-normal.woff2) format("woff2"); }
+  @font-face { font-family: "Hanken Grotesk"; font-weight: 600; src: url(fonts/hanken-grotesk-latin-600-normal.woff2) format("woff2"); }
+  :root { --bg: oklch(0.16 0 0); --surface: oklch(0.19 0 0); --field: oklch(0.23 0 0); --border: oklch(0.28 0 0); --text: oklch(0.99 0 0); --muted: oklch(0.73 0 0); --accent: oklch(0.6 0.23 23); --accent-dim: oklch(0.38 0.14 23); --on-accent: oklch(0.98 0.01 20); }
+    * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 14px/1.5 "Hanken Grotesk", "Segoe UI", sans-serif; overflow: hidden; user-select: none; }
+  body { border: 1px solid var(--border); display: flex; flex-direction: column; }
+  header { height: 44px; display: flex; align-items: center; justify-content: space-between; padding: 0 8px 0 16px; border-bottom: 1px solid var(--border); }
+  header .name { font-weight: 600; font-size: 13px; color: var(--muted); letter-spacing: .02em; }
+  header button { width: 36px; height: 30px; border: 0; background: transparent; color: var(--muted); border-radius: 6px; font-size: 16px; cursor: pointer; }
+  header .ctl { display: flex; gap: 2px; }
+  header button { line-height: 1; padding: 0; }
+  header #x:hover { background: #c42b1c; color: #fff; }
+  header button:hover { background: var(--field); color: #fff; }
+  main { flex: 1; padding: 22px 26px 26px; display: flex; flex-direction: column; min-height: 0; }
+  .screen { display: none; flex: 1; flex-direction: column; min-height: 0; }
+  .screen.on { display: flex; }
+  .hero { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 6px; }
+  .hero img { width: 150px; height: 150px; object-fit: contain; margin-bottom: 8px; }
+  .hero h1 { margin: 0; font: 700 34px "Bricolage Grotesque", sans-serif; letter-spacing: -.02em; letter-spacing: .01em; }
+  .hero p { margin: 4px 0 0; color: var(--muted); max-width: 380px; }
+  .primary { height: 44px; padding: 0 36px; border: 0; border-radius: 10px; background: var(--accent); color: var(--on-accent); font-weight: 700; font-size: 15px; cursor: pointer; margin-top: 18px; }
+  .primary:hover { opacity: .88; }
+  .fine { font-size: 12px; color: var(--muted); opacity:.8; margin-top: 12px; }
+  .top { display: flex; align-items: center; gap: 14px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); margin-bottom: 14px; }
+  .top img { width: 38px; height: 38px; object-fit: contain; }
+  .top strong { display: block; font-size: 15px; }
+  .top span { font-size: 12px; color: var(--muted); }
+  .panel { flex: 1; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); padding: 18px; display: flex; flex-direction: column; min-height: 0; }
+  .meter { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .percent { font: 700 42px/1 "Bricolage Grotesque", sans-serif; }
+  .percent small { font: 600 11px "Hanken Grotesk", sans-serif; letter-spacing: .2em; color: var(--muted); margin-left: 10px; }
+  .chips { display: flex; gap: 8px; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border-radius: 999px; border: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+  .chip i { width: 7px; height: 7px; border-radius: 50%; background: var(--field); }
+  .chip.on { color: var(--text); }
+  .chip.prepare.on { background: oklch(0.25 0.06 23); border-color: var(--accent-dim); } .chip.prepare.on i { background: var(--accent-dim); }
+  .chip.unpack.on { background: oklch(0.28 0.10 23); border-color: var(--accent); } .chip.unpack.on i { background: var(--accent); }
+  .chip.check.on { background: var(--field); border-color: var(--muted); } .chip.check.on i { background: var(--text); }
+  .grid { display: grid; grid-template-columns: repeat(24, 1fr); gap: 4px; }
+  .cell { aspect-ratio: 1; border-radius: 3px; background: var(--field); transition: background-color .35s ease; }
+  .cell.p { background: var(--accent-dim); } .cell.u { background: var(--accent); } .cell.c { background: var(--text); }
+  .legend { display: flex; justify-content: center; gap: 22px; margin: 14px 0 12px; font-size: 12px; color: var(--muted); }
+  .legend span { display: inline-flex; align-items: center; gap: 7px; }
+  .legend i { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: auto; }
+  .stat { border: 1px solid var(--border); border-radius: 10px; background: var(--bg); padding: 9px 12px; }
+  .stat span { display: block; font-size: 11px; color: var(--muted); }
+  .stat b { font: 600 12px "Hanken Grotesk", sans-serif; color: var(--text); }
+  .error { color: oklch(0.75 0.15 23); max-width: 400px; }
+</style>
+</head>
+<body>
+<header data-tauri-drag-region>
+  <span class="name" data-tauri-drag-region>Kitsu Setup</span>
+  <div class="ctl"><button id="min" aria-label="Minimize" title="Minimize">&minus;</button><button id="x" aria-label="Close" title="Close">&times;</button></div>
+</header>
+<main>
+  <section class="screen on" id="welcome">
+    <div class="hero">
+      <img src="logo.png" alt="" />
+      <h1>Kitsu</h1>
+      <p>Anime, movies and TV in one place. Fast to start, easy on the eyes.</p>
+      <button class="primary" id="go">Install Kitsu</button>
+      <div class="fine">Installs for your account only. No administrator access needed.</div>
+    </div>
+  </section>
+  <section class="screen" id="working">
+    <div class="top"><img src="logo.png" alt="" /><div><strong>Kitsu</strong><span id="what">Preparing the installer...</span></div></div>
+    <div class="panel">
+      <div class="meter">
+        <div class="percent"><span id="pct">0%</span><small id="phase">PREPARE</small></div>
+        <div class="chips"><span class="chip prepare" id="c-prepare"><i></i>Prepare</span><span class="chip unpack" id="c-unpack"><i></i>Unpack</span><span class="chip check" id="c-check"><i></i>Check files</span></div>
+      </div>
+      <div class="grid" id="grid"></div>
+      <div class="legend"><span><i style="background:var(--field)"></i>Not yet</span><span><i style="background:var(--accent-dim)"></i>Prepared</span><span><i style="background:var(--accent)"></i>Unpacked</span><span><i style="background:var(--text)"></i>Checked</span></div>
+      <div class="stats">
+        <div class="stat"><span>Installed</span><b id="s-size">0 MiB</b></div>
+        <div class="stat"><span>Speed</span><b id="s-speed">-</b></div>
+        <div class="stat"><span>Time left</span><b id="s-eta">-</b></div>
+      </div>
+    </div>
+  </section>
+  <section class="screen" id="finished">
+    <div class="hero">
+      <img src="logo.png" alt="" />
+      <h1 id="fin-title">Kitsu is ready</h1>
+      <p id="fin-text">Everything was installed and checked.</p>
+      <button class="primary" id="open">Open Kitsu</button>
+    </div>
+  </section>
+  <section class="screen" id="failed">
+    <div class="hero">
+      <h1>Setup could not finish</h1>
+      <p class="error" id="why"></p>
+      <button class="primary" id="retry">Try again</button>
+    </div>
+  </section>
+</main>
+<script>
+const COLS = 24, ROWS = 12, N = COLS * ROWS;
+const tauri = window.__TAURI__;
+const $ = (id) => document.getElementById(id);
+const show = (id) => document.querySelectorAll(".screen").forEach((s) => s.classList.toggle("on", s.id === id));
+// A fixed shuffle so the blocks fill in a scattered order.
+const rank = (() => {
+  let seed = 7; const order = Array.from({ length: N }, (_, i) => i);
+  for (let i = N - 1; i > 0; i--) { seed = (seed * 1103515245 + 12345) & 0x7fffffff; const j = seed % (i + 1); [order[i], order[j]] = [order[j], order[i]]; }
+  const r = new Array(N); order.forEach((cell, at) => (r[cell] = at / N)); return r;
+})();
+const cells = [];
+for (let i = 0; i < N; i++) { const d = document.createElement("div"); d.className = "cell"; $("grid").appendChild(d); cells.push(d); }
+const paint = (prepared, unpacked, checked) => cells.forEach((c, i) => {
+  const r = rank[i];
+  c.className = "cell" + (r < checked ? " c" : r < unpacked ? " u" : r < prepared ? " p" : "");
+});
+const mib = (b) => (b / 1048576).toFixed(b < 10485760 ? 1 : 0);
+const NAMES = { prepare: "PREPARE", unpack: "UNPACK", check: "CHECK FILES" };
+function onProgress(e) {
+  const { phase, done = 0, total = 1, speed = 0 } = e;
+  if (phase === "done") {
+    if (updating) { setTimeout(() => tauri.core.invoke("launch"), 1200); $("fin-title").textContent = "Kitsu is up to date"; $("fin-text").textContent = "Opening Kitsu..."; $("open").style.display = "none"; }
+    show("finished"); return;
+  }
+  const f = Math.min(1, done / total);
+  let prepared = 1, unpacked = 0, checked = 0, overall;
+  if (phase === "prepare") { prepared = f; overall = f * 0.1; }
+  else if (phase === "unpack") { unpacked = f; overall = 0.1 + f * 0.82; }
+  else { unpacked = 1; checked = f; overall = 0.92 + f * 0.08; }
+  paint(prepared, unpacked, checked);
+  $("pct").textContent = Math.floor(overall * 100) + "%";
+  $("phase").textContent = NAMES[phase];
+  ["prepare", "unpack", "check"].forEach((p) => $("c-" + p).classList.toggle("on", p === phase));
+  const verb = updating ? "Updating" : "Installing";
+  $("what").textContent = phase === "prepare" ? "Preparing the installer..." : phase === "unpack" ? verb + " Kitsu..." : "Checking files...";
+  if (phase === "unpack") {
+    $("s-size").textContent = mib(done) + " MiB of " + mib(total) + " MiB";
+    $("s-speed").textContent = speed > 0 ? mib(speed) + " MiB/s" : "-";
+    const left = speed > 0 ? Math.ceil((total - done) / speed) : null;
+    $("s-eta").textContent = left === null ? "-" : left <= 1 ? "about 1 s" : "about " + left + " s";
+  }
+}
+let updating = false;
+async function start() {
+  show("working"); paint(0, 0, 0); onProgress({ phase: "prepare", done: 0, total: 1 });
+  if (updating) $("what").textContent = "Updating Kitsu...";
+  try { await tauri.core.invoke("install"); }
+  catch (err) { $("why").textContent = String(err); show("failed"); }
+}
+$("go").onclick = start; $("retry").onclick = start;
+$("x").onclick = () => tauri ? tauri.core.invoke("close") : window.close();
+$("min").onclick = () => tauri && tauri.window.getCurrentWindow().minimize();
+$("open").onclick = () => tauri && tauri.core.invoke("launch");
+if (tauri) {
+  tauri.event.listen("setup-progress", (e) => onProgress(e.payload));
+  tauri.core.invoke("is_update").then((yes) => { if (yes) { updating = true; start(); } });
+}
+if (!tauri && location.hash.startsWith("#demo")) {
+  // Browser preview with fake progress (used for screenshots only).
+  const at = Number(location.hash.split("=")[1] || 57) / 100; show("working");
+  const total = 75e6; onProgress({ phase: "unpack", done: total * ((at - 0.1) / 0.82), total, speed: 96 * 1048576 });
+}
+</script>
+</body>
+</html>

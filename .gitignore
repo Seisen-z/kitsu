@@ -1,0 +1,20 @@
+# Build output
+target/
+node_modules/
+dist/
+build/
+.dart_tool/
+**/gen/
+*.log
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.key
+
+# Tools
+.claude/
+
+# Reference screenshots of other sites, kept local
+referenceui/

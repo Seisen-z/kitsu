@@ -1,0 +1,21 @@
+[package]
+name = "kitsu-setup"
+version = "1.0.0"
+description = "Kitsu Setup"
+edition = "2021"
+
+# Its own project: it is built after the app, so the real installer can be packed inside it.
+[workspace]
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+tauri = "2"
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

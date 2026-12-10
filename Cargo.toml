@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["core", "Kitsu PC/src-tauri"]
+
+# Keep target/ from ballooning: slim debug info, no incremental cache.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
+
+# matroska-demuxer 0.8.1 reads the first cluster's header instead of the target cluster's when it
+# seeks with cue points that have a relative position, which lands in the middle of a block.
+[patch.crates-io]
+matroska-demuxer = { path = "vendor/matroska-demuxer" }

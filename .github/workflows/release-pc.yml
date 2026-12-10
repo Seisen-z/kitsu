@@ -1,0 +1,100 @@
+# Releases Kitsu for PC. Runs only for tags that start with "pc-v" (for example pc-v0.1.0), so it never
+# touches the mobile releases, which use their own "mobile-v" tags.
+name: Release PC
+
+on:
+  push:
+    tags: ["pc-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build, for example pc-v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: Kitsu PC
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: The tag must match the app version
+        shell: bash
+        run: |
+          version="${TAG#pc-v}"
+          app=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [ "$version" != "$app" ]; then echo "Tag $TAG does not match tauri.conf.json version $app"; exit 1; fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: Kitsu PC/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            Kitsu PC/setup/src-tauri -> target
+      - run: npm ci
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: Kitsu PC
+          tagName: ${{ env.TAG }}
+          releaseName: "Kitsu PC ${{ env.TAG }}"
+          releaseBody: "Install Kitsu with the setup file below. Existing installs update themselves."
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true
+      - name: Build Kitsu Setup (branded installer that carries the real installer)
+        shell: bash
+        run: |
+          nsis=$(ls "$GITHUB_WORKSPACE"/target/release/bundle/nsis/*-setup.exe | head -n 1)
+          oldname=$(basename "$nsis")
+          export KITSU_INSTALLER="$nsis"
+          (cd setup && npx tauri build --no-bundle)
+          new="Kitsu_${TAG#pc-}.exe"
+          mkdir installer-out
+          cp setup/src-tauri/target/release/kitsu-setup.exe "installer-out/$new"
+          # The updater downloads this same file, so it is signed with the updater key.
+          npx tauri signer sign "installer-out/$new"
+          sig=$(cat "installer-out/$new.sig")
+          echo "OLD=$oldname" >> "$GITHUB_ENV"
+          echo "NEW=$new" >> "$GITHUB_ENV"
+          echo "SIG=$sig" >> "$GITHUB_ENV"
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      - name: Publish Kitsu_vX.Y.Z.exe and point the updater at it
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p latest.json -D installer-out
+          node -e '
+            const fs = require("fs");
+            const file = "installer-out/latest.json";
+            const json = JSON.parse(fs.readFileSync(file, "utf8"));
+            const target = Object.values(json.platforms).filter((p) => p.url.includes(process.env.OLD));
+            if (!target.length) throw new Error("installer not found in latest.json");
+            for (const p of target) {
+              p.url = p.url.split(process.env.OLD).join(process.env.NEW);
+              p.signature = process.env.SIG;
+            }
+            fs.writeFileSync(file, JSON.stringify(json, null, 2));
+          '
+          gh release upload "$TAG" "installer-out/$NEW" installer-out/latest.json --clobber -R "$GITHUB_REPOSITORY"
+          gh release delete-asset "$TAG" "$OLD" -y -R "$GITHUB_REPOSITORY"
+          gh release delete-asset "$TAG" "$OLD.sig" -y -R "$GITHUB_REPOSITORY" || true

@@ -1,0 +1,69 @@
+// Every call goes to the Rust core. No logic lives here.
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  AiringItem, AnimeDetails, AnimeSummary, Candidate, ContinueItem, CoreError, Filters,
+  CinemaKind, CinemaOrder, HomeFeed, ImportReport, Progress, SkipTimes, SubTrack, CuePage, StreamHandle, WatchEntry, WatchStatus,
+} from "./types";
+
+const CATALOG_TTL_MS = 10 * 60 * 1000;
+const catalogCache = new Map<string, { at: number; rows: Promise<AnimeSummary[]> }>();
+
+export const api = {
+  search: (f: Filters, page: number) =>
+    invoke<AnimeSummary[]>("search", { query: f.query, season: f.season, year: f.year, genre: f.genre, format: f.format, sort: f.sort, page }),
+  cinemaCatalog: (kind: CinemaKind, order: CinemaOrder, genre: string | null, search: string | null, page: number) => {
+    // Pages are remembered for a few minutes, so coming back to a screen is instant.
+    const key = JSON.stringify([kind, order, genre, search, page]);
+    const hit = catalogCache.get(key);
+    if (hit && Date.now() - hit.at < CATALOG_TTL_MS) return hit.rows;
+    const rows = invoke<AnimeSummary[]>("cinema_catalog", { kind, order, genre, search, page });
+    catalogCache.set(key, { at: Date.now(), rows });
+    rows.catch(() => catalogCache.delete(key));
+    return rows;
+  },
+  popular: (page: number) => invoke<AnimeSummary[]>("popular", { page }),
+  airingThisWeek: (page: number) => invoke<AiringItem[]>("airing_this_week", { page }),
+  homeFeed: () => invoke<HomeFeed>("home_feed"),
+  latestEpisodes: (page: number) => invoke<AiringItem[]>("latest_episodes", { page }),
+  randomAnime: () => invoke<AnimeSummary>("random_anime"),
+  airingSchedule: () => invoke<AiringItem[]>("airing_schedule"),
+  seasons: (id: number) => invoke<AnimeSummary[]>("anime_seasons", { id }),
+  details: (id: number) => invoke<AnimeDetails>("anime_details", { id }),
+  fileSkipTimes: (streamId: string) => invoke<SkipTimes>("file_skip_times", { streamId }),
+  skipTimes: (malId: number, episode: number, length = 0) => invoke<SkipTimes>("skip_times", { malId, episode, length }),
+  subtitleFocus: (streamId: string, seconds: number) => invoke<void>("subtitle_focus", { streamId, seconds }),
+  subtitleTracks: (streamId: string) => invoke<SubTrack[]>("subtitle_tracks", { streamId }),
+  audioFallback: (streamId: string) => invoke<{ url: string; duration: number; skew_ms: number }>("audio_fallback", { streamId }),
+  streamReady: (streamId: string) => invoke<number | null>("stream_ready", { streamId }),
+  storageBytes: () => invoke<number>("storage_bytes"),
+  clearStorage: () => invoke<number>("clear_storage"),
+  setPresence: (title: string, episode: string, image: string | null, startedAt: number | null) => invoke<void>("set_presence", { title, episode, image, startedAt }),
+  clearPresence: () => invoke<void>("clear_presence"),
+  audioStart: (streamId: string, at: number) => invoke<number>("audio_start", { streamId, at }),
+  subtitleCues: (streamId: string, track: number, from: number) => invoke<CuePage>("subtitle_cues", { streamId, track, from }),
+  continueList: (limit: number, scope: "anime" | "movies" | "shows") => invoke<ContinueItem[]>("continue_list", { limit, scope }),
+  startWatching: (anime: AnimeSummary) => invoke<void>("start_watching", { anime }),
+  watchlist: (status: WatchStatus) => invoke<WatchEntry[]>("watchlist", { status }),
+  watchEntry: (id: number) => invoke<WatchEntry | null>("watch_entry", { id }),
+  setStatus: (anime: AnimeSummary, status: WatchStatus) => invoke<void>("set_status", { anime, status }),
+  removeFromList: (id: number) => invoke<void>("remove_from_list", { id }),
+  episodeProgress: (id: number) => invoke<Progress[]>("episode_progress", { id }),
+  releases: (anime: AnimeSummary, episode: number) => invoke<Candidate[]>("releases", { anime, episode }),
+  openStream: (animeId: number, episode: number, input: string) =>
+    invoke<StreamHandle>("open_stream", { animeId, episode, input }),
+  closeStream: (streamId: string) => invoke<void>("close_stream", { streamId }),
+  saveProgress: (animeId: number, episode: number, positionS: number, durationS: number) =>
+    invoke<Progress>("save_progress", { animeId, episode, positionS, durationS }),
+  finishEpisode: (animeId: number, episode: number) => invoke<void>("finish_episode", { animeId, episode }),
+  nextEpisode: (episode: number, total: number | null) => invoke<number | null>("next_episode", { episode, total }),
+  getSetting: (key: string) => invoke<string | null>("get_setting", { key }),
+  setSetting: (key: string, value: string) => invoke<void>("set_setting", { key, value }),
+  exportHistory: (path: string) => invoke<void>("export_history", { path }),
+  importHistory: (path: string) => invoke<ImportReport>("import_history", { path }),
+};
+
+/** Tauri sends a CoreError object. Anything else is wrapped so screens always get one shape. */
+export function toCoreError(e: unknown): CoreError {
+  if (e && typeof e === "object" && "message" in e && "kind" in e) return e as CoreError;
+  return { kind: "Network", message: typeof e === "string" ? e : e instanceof Error ? e.message : "Something went wrong" };
+}

@@ -1,0 +1,26 @@
+[package]
+name = "kitsu_core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip", "brotli"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+tokio-util = { version = "0.7.20", features = ["io"] }
+tokio = { version = "1", features = ["net", "fs", "io-util", "rt", "time", "sync", "process"] }
+librqbit = { version = "9.1.0", default-features = false, features = ["http-api-client"] }
+futures-util = { version = "0.3.34", default-features = false }
+matroska-demuxer = "0.8"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
+
+# The PC build keeps the system TLS and hashing; Android has no OpenSSL, so it uses the pure Rust ones.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+librqbit = { version = "9.1.0", default-features = false, features = ["default-tls"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
