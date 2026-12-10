@@ -23,14 +23,23 @@ pub(crate) fn program(name: &str) -> String {
     exe
 }
 
+/// A command for ffmpeg or ffprobe. On Windows it must not open a console window, or one flashes on screen
+/// every time a video is read.
+pub(crate) fn command(name: &str) -> Command {
+    let mut cmd = Command::new(program(name));
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd
+}
+
 /// True when ffmpeg can be started.
 pub async fn available() -> bool {
-    Command::new(program("ffmpeg")).arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().await.map(|s| s.success()).unwrap_or(false)
+    command("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().await.map(|s| s.success()).unwrap_or(false)
 }
 
 /// Length of the video in seconds, read from its header.
 pub async fn duration(url: &str) -> Option<f64> {
-    let out = Command::new(program("ffprobe"))
+    let out = command("ffprobe")
         .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", url])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -43,7 +52,7 @@ pub async fn duration(url: &str) -> Option<f64> {
 /// How many milliseconds the picture starts after the sound in the file (negative: before). A fragmented mp4
 /// starts every track at zero, so without this correction the sound would play that much early.
 pub async fn skew_ms(url: &str) -> i32 {
-    let out = Command::new(program("ffprobe"))
+    let out = command("ffprobe")
         .args(["-v", "error", "-show_entries", "stream=codec_type,start_time", "-of", "csv=p=0", url])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -67,7 +76,7 @@ pub async fn start_near(url: &str, at: f64) -> f64 {
     if at <= 0.5 {
         return 0.0;
     }
-    let out = Command::new(program("ffprobe"))
+    let out = command("ffprobe")
         .args(["-v", "error", "-select_streams", "v:0", "-read_intervals", &format!("{at:.3}%+#1"), "-show_entries", "packet=pts_time", "-of", "csv=p=0", url])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -107,7 +116,7 @@ pub(super) async fn serve(State(registry): State<Registry>, Path(id): Path<Strin
     let start = param("start=").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
     let delay = param("delay=").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0).clamp(-10000, 10000);
 
-    let spawned = Command::new(program("ffmpeg"))
+    let spawned = command("ffmpeg")
         .args(args(&format!("http://{host}/stream/{id}"), start.max(0.0), delay))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -4,7 +4,6 @@
 use crate::skip::{SkipTimes, Span};
 use serde_json::Value;
 use std::process::Stdio;
-use tokio::process::Command;
 
 struct Chapter {
     start: f64,
@@ -37,7 +36,7 @@ fn parse(json: &Value) -> Vec<Chapter> {
 
 /// Skip times from the chapters of the video at `url`. Empty when the file has none or ffprobe is missing.
 pub async fn from_file(url: &str) -> SkipTimes {
-    let out = Command::new(crate::server::transcode::program("ffprobe"))
+    let out = crate::server::transcode::command("ffprobe")
         .args(["-v", "error", "-show_chapters", "-of", "json", url])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
