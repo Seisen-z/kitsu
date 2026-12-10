@@ -1,6 +1,7 @@
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { getVersion } from "@tauri-apps/api/app";
 import { useEffect, useMemo, useState } from "react";
+import { api } from "./api";
 import { Button } from "./components/ui";
 
 /** Kitsu only looks for updates here. Downloading and installing happen in the update window. */
@@ -117,7 +118,8 @@ export function UpdateWatcher() {
   const [hidden, setHidden] = useState<string | null>(null);
   useEffect(() => {
     if (import.meta.env.DEV) return;
-    const run = () => void checkForUpdate();
+    // The setting is read at each check, so turning it off takes effect without a restart.
+    const run = () => void api.getSetting("auto_update").then((v) => { if (v !== "off") void checkForUpdate(); }, () => void checkForUpdate());
     const first = window.setTimeout(run, 8000);
     const again = window.setInterval(run, 4 * 3600 * 1000);
     return () => {

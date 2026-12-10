@@ -1,7 +1,7 @@
 {
   "name": "kitsu-pc",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "scripts": {
     "tokens": "node scripts/gen-theme.mjs",
@@ -13,6 +13,7 @@
     "@fontsource/bricolage-grotesque": "^5.3.1",
     "@fontsource/hanken-grotesk": "^5.3.1",
     "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-autostart": "^2.7.0",
     "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-notification": "^2.8.1",
     "@tauri-apps/plugin-opener": "^2.7.3",

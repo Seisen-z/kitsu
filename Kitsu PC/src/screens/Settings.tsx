@@ -1,3 +1,4 @@
+import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useEffect, useState, type ReactNode } from "react";
 import { ALERTS_BLOCKED, allowAlerts, testAlert } from "../alerts";
@@ -57,6 +58,10 @@ export function Settings() {
   const [language, setLanguage] = useState("en");
   const [autoClear, setAutoClear] = useState(false);
   const [alerts, setAlerts] = useState(false);
+  const [startup, setStartup] = useState(false);
+  const [startMinimized, setStartMinimized] = useState(false);
+  const [closeToTray, setCloseToTray] = useState(false);
+  const [autoUpdate, setAutoUpdate] = useState(true);
   const [discord, setDiscord] = useState(true);
   const [used, setUsed] = useState<number | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -67,6 +72,10 @@ export function Settings() {
     api.getSetting("discord_presence").then((v) => setDiscord(v !== "off"), () => {});
     api.getSetting("notify_episodes").then((v) => setAlerts(v === "on"), () => {});
     api.getSetting("auto_clear").then((v) => setAutoClear(v === "on"), () => {});
+    isEnabled().then(setStartup, () => {});
+    api.getSetting("start_minimized").then((v) => setStartMinimized(v === "on"), () => {});
+    api.getSetting("close_to_tray").then((v) => setCloseToTray(v === "on"), () => {});
+    api.getSetting("auto_update").then((v) => setAutoUpdate(v !== "off"), () => {});
     api.storageBytes().then(setUsed, () => setUsed(null));
   }, []);
 
@@ -108,6 +117,61 @@ export function Settings() {
     <div className="mx-auto max-w-3xl p-8 pb-16">
       <h1 className="font-display text-title-l font-bold">Settings</h1>
       <p className="mt-1 text-body-l text-text-muted">Changes save as you make them.</p>
+
+      <Section title="General">
+        <Row title="Launch Kitsu when Windows starts" hint="Opens Kitsu for you when you sign in to Windows.">
+          <Toggle
+            label="Launch Kitsu when Windows starts"
+            on={startup}
+            onChange={(v) =>
+              void run(async () => {
+                await (v ? enable() : disable());
+                setStartup(v);
+                return null;
+              })
+            }
+          />
+        </Row>
+        <Row title="Start in the system tray" hint="When Kitsu starts with Windows, keep it hidden in the tray until you open it.">
+          <Toggle
+            label="Start in the system tray"
+            on={startMinimized}
+            onChange={(v) =>
+              void run(async () => {
+                await api.setSetting("start_minimized", v ? "on" : "off");
+                setStartMinimized(v);
+                return null;
+              })
+            }
+          />
+        </Row>
+        <Row title="Close to the system tray instead of exiting" hint="Hides Kitsu in the tray when you click X. Use the tray icon to open it again or quit.">
+          <Toggle
+            label="Close to the system tray"
+            on={closeToTray}
+            onChange={(v) =>
+              void run(async () => {
+                await api.setSetting("close_to_tray", v ? "on" : "off");
+                setCloseToTray(v);
+                return null;
+              })
+            }
+          />
+        </Row>
+        <Row title="Check for updates automatically" hint="Looks for a new version when Kitsu opens and every few hours. You always choose when to install.">
+          <Toggle
+            label="Check for updates automatically"
+            on={autoUpdate}
+            onChange={(v) =>
+              void run(async () => {
+                await api.setSetting("auto_update", v ? "on" : "off");
+                setAutoUpdate(v);
+                return null;
+              })
+            }
+          />
+        </Row>
+      </Section>
 
       <Section title="Playback">
         <Row title="Play the next episode" hint="Starts the next episode when one ends.">

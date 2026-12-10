@@ -5,7 +5,10 @@ mod presence;
 
 use kitsu_core::anilist::{unix_now, HttpTransport};
 use kitsu_core::{AniList, CachedTransport, Cinema, Db, Playback, SharedDb};
-use tauri::Manager;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, WindowEvent};
 
 /// AniList replies stay fresh for an hour.
 const CACHE_TTL_S: i64 = 3600;
@@ -16,6 +19,8 @@ pub struct AppState {
     pub playback: Playback,
     pub cinema: Cinema,
     pub presence: presence::Presence,
+    /// Closing the window hides it to the tray instead of quitting. Mirrors the "close_to_tray" setting.
+    pub close_to_tray: AtomicBool,
 }
 
 impl AppState {
@@ -24,8 +29,20 @@ impl AppState {
     }
 }
 
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
+        // Must come first. A second start (a shortcut clicked twice, or an update reopening the app) brings the
+        // window that is already open to the front instead of opening another one.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--autostart"])))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -37,8 +54,49 @@ pub fn run() {
             let db = Db::open(&dir.join("kitsu.db"))?.shared();
             let anilist = AniList::with_transport(CachedTransport::new(HttpTransport::new(), db.clone(), CACHE_TTL_S));
             let playback = tauri::async_runtime::block_on(Playback::start(db.clone(), dir.join("downloads")))?;
-            app.manage(AppState { db, anilist, playback, cinema: Cinema::new(), presence: Default::default() });
+            let setting = |key: &str| db.lock().ok().and_then(|d| d.setting(key).ok().flatten());
+            let close_to_tray = setting("close_to_tray").as_deref() == Some("on");
+            let start_minimized = setting("start_minimized").as_deref() == Some("on");
+            app.manage(AppState { db, anilist, playback, cinema: Cinema::new(), presence: Default::default(), close_to_tray: AtomicBool::new(close_to_tray) });
+
+            // The tray icon is how a hidden window comes back.
+            let open = MenuItem::with_id(app, "open", "Open Kitsu", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let mut tray = TrayIconBuilder::new()
+                .tooltip("Kitsu")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "open" => show_main(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                        show_main(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(app)?;
+
+            // Started by Windows at sign-in: go straight to the tray when the user asked for that.
+            if start_minimized && std::env::args().any(|a| a == "--autostart") {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.state::<AppState>().close_to_tray.load(Ordering::Relaxed) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::search,

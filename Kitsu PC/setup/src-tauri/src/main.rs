@@ -68,10 +68,11 @@ fn run(app: AppHandle, switches: Vec<String>) -> Result<(), String> {
     let expected = expected_bytes();
     let before = folder_size(&install_dir());
     let began = Instant::now();
-    // This window is the only interface: the real installer always runs silently.
+    // This window is the only interface: the real installer always runs silently. It must not reopen Kitsu
+    // itself (/R): this window does that when it is done, and both would give two Kitsu windows.
     let mut args: Vec<String> = switches
         .into_iter()
-        .filter(|a| !a.eq_ignore_ascii_case("/P") && !a.eq_ignore_ascii_case("/S"))
+        .filter(|a| !["/P", "/S", "/R"].iter().any(|s| a.eq_ignore_ascii_case(s)))
         .collect();
     args.push("/S".into());
     let mut child = Command::new(&installer)

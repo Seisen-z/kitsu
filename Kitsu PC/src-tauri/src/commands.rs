@@ -215,6 +215,9 @@ pub fn get_setting(state: State<'_, AppState>, key: String) -> Res<Option<String
 
 #[tauri::command]
 pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Res<()> {
+    if key == "close_to_tray" {
+        state.close_to_tray.store(value == "on", std::sync::atomic::Ordering::Relaxed);
+    }
     lock(&state).set_setting(&key, &value)
 }
 
