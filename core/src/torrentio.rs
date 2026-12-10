@@ -10,6 +10,8 @@ use serde_json::Value;
 /// Most releases kept per title.
 const MAX_RELEASES: usize = 60;
 const API: &str = "https://torrentio.strem.fun";
+/// Torrentio's own filter, so only 1080p and 720p come back: no remux, HDR, Dolby Vision, 3D, 4K, 480p, camera or unknown.
+const FILTER: &str = "qualityfilter=brremux,hdrall,dolbyvision,dolbyvisionwithhdr,threed,4k,480p,other,scr,cam,unknown";
 /// Added to every magnet so peers can be found even when Torrentio lists no trackers.
 const TRACKERS: [&str; 4] = [
     "udp://tracker.opentrackr.org:1337/announce",
@@ -48,14 +50,13 @@ impl<S: JsonSource> SourceProvider for TorrentioProvider<S> {
     async fn search(&self, anime: &AnimeSummary, episode: u32) -> Result<Vec<Candidate>> {
         let imdb = imdb_id(anime.id);
         let url = if anime.format.as_deref() == Some("MOVIE") {
-            format!("{API}/stream/movie/{imdb}.json")
+            format!("{API}/{FILTER}/stream/movie/{imdb}.json")
         } else {
             let (season, number) = split_episode(episode);
-            format!("{API}/stream/series/{imdb}:{season}:{number}.json")
+            format!("{API}/{FILTER}/stream/series/{imdb}:{season}:{number}.json")
         };
         let body = self.source.get(&url).await?;
         let mut list: Vec<Candidate> = body["streams"].as_array().into_iter().flatten().filter_map(candidate).collect();
-        list.retain(|c| is_bluray(&c.label));
         // The video player cannot decode Dolby or DTS sound, so releases with other sound come first and, when any exist, alone.
         if list.iter().any(|c| !has_unplayable_audio(&c.label)) {
             list.retain(|c| !has_unplayable_audio(&c.label));
@@ -107,39 +108,17 @@ fn codec_of(s: &Value, label: &str) -> Option<&'static str> {
     }
 }
 
-/// Biggest size worth streaming, by quality. Remuxes of 40 GB take minutes to start; a 8 GB encode starts at once.
-fn size_cap(quality: &str) -> u64 {
-    const GB: u64 = 1 << 30;
-    match quality {
-        "2160p" => 25 * GB,
-        "1080p" => 12 * GB,
-        _ => 6 * GB,
-    }
-}
-
-/// In each quality and codec, keeps the releases that start fast: well seeded and not huge.
-/// A rule is skipped when it would leave that quality with nothing.
+/// In each quality and codec, keeps the well seeded releases (5 or more seeders). Any size is kept.
+/// The rule is skipped when it would leave that quality with nothing.
 fn keep_fast_starters(list: &mut Vec<Candidate>) {
     let group = |c: &Candidate| format!("{}|{}", c.quality, c.codec);
     let groups: std::collections::HashSet<String> = list.iter().map(group).collect();
     for g in groups {
-        let fits = |c: &Candidate| group(c) != g || c.size_bytes <= size_cap(&c.quality);
-        if list.iter().any(|c| group(c) == g && fits(c)) {
-            list.retain(fits);
-        }
         let seeded = |c: &Candidate| group(c) != g || c.seeders >= 5;
         if list.iter().any(|c| group(c) == g && seeded(c)) {
             list.retain(seeded);
         }
     }
-}
-
-/// True for releases taken from a Blu-ray disc: BluRay, BDRip, BRRip, BDRemux and plain remuxes.
-fn is_bluray(label: &str) -> bool {
-    const OK: [&str; 8] = ["bluray", "bdrip", "brrip", "bdremux", "remux", "bd", "bdmv", "uhdbd"];
-    let lower = label.to_lowercase();
-    let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    words.iter().any(|w| OK.contains(w)) || words.windows(2).any(|w| w == ["blu", "ray"])
 }
 
 /// True when the release name says the sound is in a format the built-in player cannot decode.
@@ -222,7 +201,7 @@ mod tests {
     async fn reads_quality_seeders_size_and_magnet() {
         let p = TorrentioProvider::with_source(Fake(streams(), Mutex::default()));
         let list = releases(&p, &movie(), 1).await.unwrap();
-        assert_eq!(p.source.1.lock().unwrap()[0], format!("{API}/stream/movie/tt1160419.json"));
+        assert_eq!(p.source.1.lock().unwrap()[0], format!("{API}/{FILTER}/stream/movie/tt1160419.json"));
         assert_eq!(list.len(), 2);
         assert_eq!((list[0].quality.as_str(), list[0].seeders), ("2160p", 499));
         assert_eq!(list[0].size_bytes, (6.93 * (1u64 << 30) as f64) as u64);
@@ -237,7 +216,7 @@ mod tests {
         let p = TorrentioProvider::with_source(Fake(json!({ "streams": [] }), Mutex::default()));
         let show = AnimeSummary { id: crate::cinema::BASE + 903747, format: Some("TV".into()), ..Default::default() };
         p.search(&show, 2005).await.unwrap();
-        assert_eq!(p.source.1.lock().unwrap()[0], format!("{API}/stream/series/tt0903747:2:5.json"));
+        assert_eq!(p.source.1.lock().unwrap()[0], format!("{API}/{FILTER}/stream/series/tt0903747:2:5.json"));
     }
 
     #[test]
@@ -263,24 +242,14 @@ mod tests {
     }
 
     #[test]
-    fn prefers_releases_that_start_fast() {
+    fn keeps_well_seeded_releases_of_any_size() {
         let gb = 1u64 << 30;
         let r = |q: &str, size: u64, seeders: u32| Candidate { label: format!("{q}/{size}/{seeders}"), quality: q.into(), size_bytes: size * gb, seeders, magnet: String::new(), subtitles: Vec::new(), codec: String::new() };
         let mut list = vec![r("1080p", 40, 900), r("1080p", 8, 300), r("1080p", 3, 2), r("2160p", 60, 50), r("720p", 20, 1)];
         keep_fast_starters(&mut list);
         let kept: Vec<_> = list.iter().map(|c| c.label.as_str()).collect();
-        // The 40 GB and 2-seed 1080p go. The only 2160p and 720p stay, since dropping them would leave nothing.
-        assert_eq!(kept, vec!["1080p/8/300", "2160p/60/50", "720p/20/1"]);
-    }
-
-    #[test]
-    fn keeps_only_blu_ray_releases() {
-        for good in ["Movie.2024.1080p.BluRay.x264", "Movie 2024 Blu-Ray 2160p", "Movie.2024.720p.BRRip", "Movie 2024 BDRip", "Movie.2024.UHD.BDRemux", "Movie 2024 2160p REMUX"] {
-            assert!(is_bluray(good), "{good}");
-        }
-        for bad in ["Movie.2024.HDCAM.x264", "Movie.2024.1080p.WEBRip", "Movie 2024 2160p WEB-DL DDP5.1", "Movie.2024.HDTS", "Movie 2024 HDRip"] {
-            assert!(!is_bluray(bad), "{bad}");
-        }
+        // Big files stay. Only the 2-seed 1080p goes. The only 2160p and 720p stay, since dropping them would leave nothing.
+        assert_eq!(kept, vec!["1080p/40/900", "1080p/8/300", "2160p/60/50", "720p/20/1"]);
     }
 
     #[test]

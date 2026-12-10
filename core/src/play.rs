@@ -40,7 +40,7 @@ pub struct Playback {
     db: SharedDb,
     scans: Mutex<HashMap<String, Arc<Scan>>>,
     /// Movie and show streams: the title and episode they play, to look up outside subtitles.
-    titles: Mutex<HashMap<String, (u32, u32)>>,
+    titles: Mutex<HashMap<String, (u32, u32, Option<String>)>>,
     /// Outside subtitle lists and downloaded cues, by stream and by file address.
     listings: Mutex<HashMap<String, Vec<Listing>>>,
     downloaded: Mutex<HashMap<String, Arc<Vec<Cue>>>>,
@@ -76,7 +76,7 @@ impl Playback {
         let resume_s = self.db.lock().unwrap_or_else(|e| e.into_inner()).resume_position(anime_id, episode)?;
         let StreamEntry { id, url } = entry;
         if is_cinema(anime_id) {
-            self.titles.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), (anime_id, episode));
+            self.titles.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), (anime_id, episode, release_name(input)));
         }
         Ok(StreamHandle { url, resume_s, stream_id: id })
     }
@@ -105,8 +105,13 @@ impl Playback {
     /// Subtitle tracks for a stream: the ones inside the video, then (for movies and shows) outside ones.
     pub async fn subtitle_tracks(&self, stream_id: &str) -> Vec<SubTrack> {
         let mut tracks = self.scan(stream_id).map(|s| s.tracks()).unwrap_or_default();
+        let mut seen: HashMap<String, usize> = HashMap::new();
         for (i, l) in self.outside(stream_id).await.iter().enumerate() {
-            let name = readable_name(None, &l.language);
+            // A second file in the same language is numbered, so they can be told apart.
+            let nth = seen.entry(l.language.clone()).or_insert(0);
+            *nth += 1;
+            let base = readable_name(None, &l.language);
+            let name = if *nth == 1 { base } else { format!("{base} {nth}") };
             tracks.push(SubTrack { id: opensubs::FIRST_ID + i as u64, language: l.language.clone(), name });
         }
         tracks
@@ -143,10 +148,10 @@ impl Playback {
         if let Some(found) = self.listings.lock().unwrap_or_else(|e| e.into_inner()).get(stream_id) {
             return found.clone();
         }
-        let title = self.titles.lock().unwrap_or_else(|e| e.into_inner()).get(stream_id).copied();
-        let Some((id, number)) = title else { return Vec::new() };
+        let title = self.titles.lock().unwrap_or_else(|e| e.into_inner()).get(stream_id).cloned();
+        let Some((id, number, release)) = title else { return Vec::new() };
         let (season, episode) = split_episode(number);
-        let found = opensubs::list(&imdb_id(id), season, episode).await.unwrap_or_default();
+        let found = opensubs::list(&imdb_id(id), season, episode, release.as_deref()).await.unwrap_or_default();
         self.listings.lock().unwrap_or_else(|e| e.into_inner()).insert(stream_id.to_string(), found.clone());
         found
     }
@@ -332,5 +337,42 @@ mod tests {
     async fn bad_input_is_rejected_before_anything_starts() {
         let e = playback().await.open_stream(1, 1, "not a link").await.unwrap_err();
         assert_eq!(e.kind, ErrorKind::Invalid);
+    }
+}
+
+/// The release name in a magnet link (`dn=`), used to pick subtitles made for the same release.
+fn release_name(input: &str) -> Option<String> {
+    let query = input.strip_prefix("magnet:?")?;
+    let raw = query.split('&').find_map(|p| p.strip_prefix("dn="))?;
+    let mut bytes = Vec::with_capacity(raw.len());
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => bytes.push(b' '),
+            b'%' if i + 2 < b.len() => match u8::from_str_radix(&raw[i + 1..i + 3], 16) {
+                Ok(v) => {
+                    bytes.push(v);
+                    i += 2;
+                }
+                Err(_) => bytes.push(b'%'),
+            },
+            c => bytes.push(c),
+        }
+        i += 1;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned()).filter(|n| !n.trim().is_empty())
+}
+
+#[cfg(test)]
+mod release_name_tests {
+    use super::release_name;
+
+    #[test]
+    fn reads_the_name_from_a_magnet() {
+        let m = "magnet:?xt=urn:btih:abc&dn=Inception%20%282010%29%201080p%20BrRip%20x264%20-%20YIFY&tr=udp%3A%2F%2Fx";
+        assert_eq!(release_name(m).as_deref(), Some("Inception (2010) 1080p BrRip x264 - YIFY"));
+        assert_eq!(release_name("magnet:?xt=urn:btih:abc"), None);
+        assert_eq!(release_name("https://example.com/v.mkv"), None);
     }
 }

@@ -104,6 +104,8 @@ export function Player({ anime, episode, input: given }: Props) {
   const [codec, setCodec] = useCodec();
 
   const details = useAsync(() => api.details(anime.id), [anime.id]);
+  // The name of this episode, when the details know it.
+  const episodeTitle = details.data?.episode_list.find((e) => e.number === episode)?.title ?? null;
   const malId = details.data?.mal_id ?? null;
   const [aniSkip, setSkip] = useState<SkipTimes>({ intro: null, outro: null });
   // Chapters inside the file ("Opening", "Ending") are exact for this video, so they win over AniSkip.
@@ -163,11 +165,22 @@ export function Player({ anime, episode, input: given }: Props) {
   // Some releases use sound formats (AC3, EAC3, DTS) a browser cannot decode. The core then converts the sound
   // with ffmpeg. That stream has no length of its own, so the video element is made to report the real
   // time and length, and a seek outside what is loaded restarts the stream at that time.
-  const converted = useRef<{ url: string; duration: number; offset: number; reload: (at: number, play: boolean) => Promise<void> } | null>(null);
+  const converted = useRef<{ url: string; duration: number; skew: number; offset: number; reload: (at: number, play: boolean) => Promise<void> } | null>(null);
   // The sound timing chosen for a title is kept and applied every time it plays.
   const syncKey = `sync-${anime.id}`;
   const savedDelay = Number(localStorage.getItem(syncKey)) || 0;
   const delayRef = useRef(savedDelay);
+  // Movie and show subtitles come from a file made by someone else, so they can be a little off. The viewer can
+  // move them: a positive number shows each line later, a negative one earlier. Kept per title and episode.
+  const subShiftKey = `subdelay-${anime.id}-${episode}`;
+  const subShift = useRef(Number(localStorage.getItem(subShiftKey)) || 0);
+  const [subShiftMs, setSubShiftMs] = useState(subShift.current);
+  const nudgeSubs = useCallback((by: number) => {
+    const next = Math.max(-60000, Math.min(60000, Math.round(subShift.current + by)));
+    subShift.current = next;
+    setSubShiftMs(next);
+    localStorage.setItem(subShiftKey, String(next));
+  }, [subShiftKey]);
   const [delayMs, setDelayMs] = useState(savedDelay);
   const convert = useCallback(async () => {
     const v = video.current;
@@ -310,7 +323,7 @@ export function Player({ anime, episode, input: given }: Props) {
     let chose = false;
     let fastUntil = 0;
 
-    const poll = async () => {
+    const pollBody = async () => {
       const v = video.current;
       if (!v) return void (timer = window.setTimeout(poll, 500));
       try {
@@ -353,6 +366,18 @@ export function Player({ anime, episode, input: given }: Props) {
         if (!done) timer = window.setTimeout(poll, Date.now() < fastUntil ? 350 : 1500);
       } catch {
         if (live) timer = window.setTimeout(poll, 3000);
+      }
+    };
+    // Only one read runs at a time. Two at once would each add the same lines, and the lines would show twice.
+    let busy = false;
+    const poll = async () => {
+      if (busy) return;
+      busy = true;
+      clearTimeout(timer);
+      try {
+        await pollBody();
+      } finally {
+        busy = false;
       }
     };
     void poll();
@@ -411,7 +436,7 @@ export function Player({ anime, episode, input: given }: Props) {
     // Worked out from the video's own time, which stays right when the sound is converted and the stream restarts.
     let last = "";
     const update = () => {
-      const t = video.current?.currentTime ?? 0;
+      const t = (video.current?.currentTime ?? 0) - subShift.current / 1000;
       const active = Array.from(subTrack.cues ?? []).filter((c) => c.startTime <= t && t < c.endTime);
       const key = active.map((c) => c.id + (c as VTTCue).text).join("\u0001");
       if (key === last) return;
@@ -768,10 +793,6 @@ export function Player({ anime, episode, input: given }: Props) {
         <button onClick={(e) => { e.stopPropagation(); leave(); }} aria-label="Back" className="flex h-11 w-11 items-center justify-center transition duration-fast ease-snap hover:opacity-85 active:scale-[0.97]">
           <Icon name="back" size={26} />
         </button>
-        <div>
-          <div className="font-display text-player-title font-bold">{anime.title}</div>
-          <div className="text-body text-text-soft">{episodeName(anime, episode)}</div>
-        </div>
       </div>
 
       {(!stream || !duration) && <LogoLoader label={stream ? "Loading video" : "Connecting"} step={stream ? 1 : 0} title={anime.title} subtitle={episodeName(anime, episode)} image={anime.banner_url ?? anime.cover_url} percent={ready} onCancel={leave} />}
@@ -781,7 +802,7 @@ export function Player({ anime, episode, input: given }: Props) {
           <div>Resolution: {v.videoWidth} × {v.videoHeight}</div>
           <div>Start: source {((timing.current.stream - timing.current.begin) / 1000).toFixed(1)} s, first picture {((timing.current.loaded - timing.current.stream) / 1000).toFixed(1)} s</div>
           <div>Dropped frames: {v.getVideoPlaybackQuality().droppedVideoFrames} of {v.getVideoPlaybackQuality().totalVideoFrames}</div>
-          <div>Sound: {converted.current ? `converted by the app (${delayMs} ms)` : "played directly"}</div>
+          <div>Sound: {converted.current ? `converted by the app (${delayMs} ms, picture starts ${converted.current.skew} ms after the sound in the file)` : "played directly"}</div>
           <div>Buffered to: {clock(v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0)}</div>
           <div>Speed: {speed}x · Volume: {Math.round(volume * 100)}%</div>
           <div>Fit: {prefs.fit}</div>
@@ -843,7 +864,17 @@ export function Player({ anime, episode, input: given }: Props) {
           <span className="rounded-s bg-field px-2 py-1 text-caption font-semibold">{isCinema(anime) ? episodeName(anime, episode) : `EP ${episode}${total ? ` / ${total}` : ""}`}</span>
         </div>
 
-        <div className="mt-1.5 flex items-center justify-between">
+        <div className="relative mt-1.5 flex items-center justify-between">
+          {/* The title sits in the middle of the row, under the bar. It hides when the window is too narrow for it (under 1200 px). */}
+          <div className="pointer-events-none absolute inset-x-0 mx-auto hidden w-[32%] min-w-0 text-center min-[1200px]:block">
+            <div className="truncate font-display text-section font-semibold" title={anime.title}>{anime.title}</div>
+            {anime.format !== "MOVIE" && (
+              <div className="truncate text-body-l text-text-soft">
+                {episodeName(anime, episode)}
+                {episodeTitle ? ` · ${episodeTitle}` : ""}
+              </div>
+            )}
+          </div>
           <div className="flex items-center gap-1">
             <ControlButton icon={playing ? "pause" : "play"} label={playing ? "Pause" : "Play"} onClick={toggle} size={30} />
             <ControlButton icon="replay" label="Back 10 seconds" onClick={() => seekBy(-10)} />
@@ -976,6 +1007,20 @@ export function Player({ anime, episode, input: given }: Props) {
                         onChange={(subStyle) => setPrefs({ subStyle })}
                         items={[{ id: "outline", label: "Outline" }, { id: "box", label: "Box" }]}
                       />
+                      {isCinema(anime) && (
+                        <>
+                          <div className="my-1 border-t border-divider" />
+                          <p className="px-4 pt-2 text-caption text-text-muted">Subtitles late? Make them earlier. Early? Make them later.</p>
+                          <div className="flex items-center justify-between gap-1.5 px-4 py-2">
+                            <Button variant="secondary" className="h-10 px-3" onClick={() => nudgeSubs(-1000)}>-1 s</Button>
+                            <Button variant="secondary" className="h-10 px-3" onClick={() => nudgeSubs(-100)}>-0.1</Button>
+                            <span className="min-w-[64px] text-center tabular-nums">{subShiftMs > 0 ? "+" : ""}{(subShiftMs / 1000).toFixed(1)} s</span>
+                            <Button variant="secondary" className="h-10 px-3" onClick={() => nudgeSubs(100)}>+0.1</Button>
+                            <Button variant="secondary" className="h-10 px-3" onClick={() => nudgeSubs(1000)}>+1 s</Button>
+                          </div>
+                          <Row label="Reset subtitle timing" onClick={() => nudgeSubs(-subShift.current)} />
+                        </>
+                      )}
                     </>
                   )}
                   {sub === "mirror" && (

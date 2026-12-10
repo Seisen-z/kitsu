@@ -15,7 +15,13 @@ pub const FIRST_ID: u64 = 1_000_000;
 pub struct Listing {
     pub language: String,
     pub url: String,
+    /// The release this file was made for, such as `Movie.2010.1080p.BluRay.x264-GROUP`. Empty when unknown.
+    pub release: String,
 }
+
+/// Files kept for each language. The first is the best match for the video; the others are there to try
+/// when its timing is off.
+pub const PER_LANGUAGE: usize = 4;
 
 fn client() -> reqwest::Client {
     reqwest::Client::builder().timeout(Duration::from_secs(20)).build().expect("http client")
@@ -25,30 +31,82 @@ fn net(e: reqwest::Error) -> CoreError {
     CoreError::new(ErrorKind::Network, format!("Could not reach the subtitle service: {e}"))
 }
 
-/// The subtitles on offer for a movie (`season == 0`) or one episode of a show.
-pub async fn list(imdb: &str, season: u32, episode: u32) -> Result<Vec<Listing>> {
+/// The subtitles on offer for a movie (`season == 0`) or one episode of a show. `release` is the name of the
+/// video being played, used to put the files made for that same release first.
+pub async fn list(imdb: &str, season: u32, episode: u32, release: Option<&str>) -> Result<Vec<Listing>> {
     let url = if season == 0 { format!("{BASE}/movie/{imdb}.json") } else { format!("{BASE}/series/{imdb}:{season}:{episode}.json") };
     let json: Value = client().get(url).send().await.map_err(net)?.json().await.map_err(net)?;
-    Ok(pick_best(&json))
+    Ok(pick_best(&json, release))
 }
 
 /// Downloads one subtitle file and reads its cues.
 pub async fn fetch(url: &str) -> Result<Vec<Cue>> {
     let text = client().get(url).send().await.map_err(net)?.text().await.map_err(net)?;
-    Ok(parse_srt(&text))
+    let mut seen = std::collections::HashSet::new();
+    // Some files repeat a line at the same time. It would show twice, so only the first is kept.
+    Ok(parse_srt(&text).into_iter().filter(|c| seen.insert((c.start.to_bits(), c.text.clone()))).collect())
 }
 
-/// Keeps the first entry of each language (the addon lists the best matches first).
-/// English comes first, then the rest by language code.
-fn pick_best(json: &Value) -> Vec<Listing> {
-    let mut found: Vec<Listing> = Vec::new();
+/// Words that say where a video came from. A subtitle made for a camera recording is never in time with a Blu-ray.
+const LOW_SOURCE: [&str; 11] = ["cam", "hdcam", "ts", "hdts", "telesync", "tc", "telecine", "scr", "screener", "dvdscr", "r5"];
+/// Words worth matching between two release names: source, picture size and codec.
+const KEY_WORDS: [&str; 22] = [
+    "bluray", "brrip", "bdrip", "remux", "webrip", "web", "dl", "webdl", "hdtv", "dvdrip", "720p", "1080p", "2160p", "4k", "x264", "x265", "h264", "h265", "hevc", "avc", "xvid", "amzn",
+];
+
+fn words(s: &str) -> Vec<String> {
+    s.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect()
+}
+
+/// The release group: the word after the last dash of the name ("Movie.2010.1080p.BluRay.x264-GROUP").
+fn group(name: &str) -> Option<String> {
+    let tail = name.trim().rsplit_once('-')?.1;
+    words(tail).into_iter().next().filter(|g| g.len() >= 3)
+}
+
+/// How well a subtitle file made for `theirs` fits the video named `hint`. Higher is better.
+fn score(theirs: &str, hint: Option<&str>) -> i32 {
+    let their_words = words(theirs);
+    let low = |w: &[String]| w.iter().any(|x| LOW_SOURCE.contains(&x.as_str()));
+    let Some(hint) = hint.filter(|h| !h.trim().is_empty()) else {
+        return if low(&their_words) { -10 } else { 0 };
+    };
+    let mine = words(hint);
+    let mut n = 0;
+    if low(&their_words) && !low(&mine) {
+        n -= 10;
+    }
+    if let (Some(a), Some(b)) = (group(theirs), group(hint)) {
+        if a == b {
+            n += 6;
+        }
+    }
+    n += KEY_WORDS.iter().filter(|k| their_words.iter().any(|w| w == *k) && mine.iter().any(|w| w == *k)).count() as i32;
+    if their_words == mine {
+        n += 10;
+    }
+    n
+}
+
+/// Keeps the best few files of each language: the ones made for the same release as the video come first, and the
+/// addon's own order (best first) breaks ties. English comes first, then the rest by language code.
+fn pick_best(json: &Value, release: Option<&str>) -> Vec<Listing> {
+    let mut by_language: Vec<(String, Vec<Listing>)> = Vec::new();
     for item in json["subtitles"].as_array().into_iter().flatten() {
         let (Some(lang), Some(url)) = (item["lang"].as_str(), item["url"].as_str()) else { continue };
-        if found.iter().any(|l| l.language == lang) {
-            continue;
+        let made_for = item["movieReleaseName"].as_str().or_else(|| item["subtitleFileName"].as_str()).unwrap_or("");
+        let listing = Listing { language: lang.to_string(), url: url.to_string(), release: made_for.to_string() };
+        match by_language.iter_mut().find(|(l, _)| l == lang) {
+            Some((_, files)) => files.push(listing),
+            None => by_language.push((lang.to_string(), vec![listing])),
         }
-        found.push(Listing { language: lang.to_string(), url: url.to_string() });
     }
+    let mut found: Vec<Listing> = Vec::new();
+    for (_, mut files) in by_language {
+        files.sort_by_key(|f| std::cmp::Reverse(score(&f.release, release)));
+        found.extend(files.into_iter().take(PER_LANGUAGE));
+    }
+    // A stable sort, so each language keeps its best file first.
     found.sort_by(|a, b| (a.language != "eng", &a.language).cmp(&(b.language != "eng", &b.language)));
     found
 }
@@ -127,12 +185,27 @@ mod tests {
     }
 
     #[test]
-    fn keeps_one_subtitle_per_language_with_english_first() {
+    fn keeps_a_few_per_language_with_english_first() {
         let json: Value = serde_json::json!({"subtitles": [
             {"lang": "fra", "url": "f1"}, {"lang": "eng", "url": "e1"}, {"lang": "eng", "url": "e2"}, {"lang": "deu", "url": "d1"}
         ]});
-        let list = pick_best(&json);
+        let list = pick_best(&json, None);
         let langs: Vec<_> = list.iter().map(|l| (l.language.as_str(), l.url.as_str())).collect();
-        assert_eq!(langs, vec![("eng", "e1"), ("deu", "d1"), ("fra", "f1")]);
+        assert_eq!(langs, vec![("eng", "e1"), ("eng", "e2"), ("deu", "d1"), ("fra", "f1")]);
+    }
+
+    #[test]
+    fn puts_the_file_made_for_this_release_first_and_camera_copies_last() {
+        let json: Value = serde_json::json!({"subtitles": [
+            {"lang": "eng", "url": "cam", "movieReleaseName": "Inception.2010.CAM.Xvid-LKRG"},
+            {"lang": "eng", "url": "other", "movieReleaseName": "Inception.2010.720p.WEB-DL.x264-FOO"},
+            {"lang": "eng", "url": "same", "movieReleaseName": "Inception.2010.1080p.BluRay.x264-YIFY"},
+        ]});
+        let list = pick_best(&json, Some("Inception (2010) 1080p BluRay x264 - YIFY"));
+        let urls: Vec<_> = list.iter().map(|l| l.url.as_str()).collect();
+        assert_eq!(urls, vec!["same", "other", "cam"]);
+        // With no name to compare, a camera copy still goes last.
+        let urls: Vec<_> = pick_best(&json, None).iter().map(|l| l.url.clone()).collect();
+        assert_eq!(urls, vec!["other", "same", "cam"]);
     }
 }

@@ -26,9 +26,12 @@ export function useCodec(): [Codec, (c: Codec) => void] {
   return [codec, set];
 }
 
-/** Releases of the chosen codec. Lists with no codec info (anime) pass through. */
+/** Releases of the chosen codec. Lists with no codec info (anime) pass through. When the title has none of the
+ * chosen codec, everything it has is shown instead of an empty list. */
 export function byCodec(list: Candidate[], codec: Codec): Candidate[] {
-  return list.some((c) => c.codec) ? list.filter((c) => c.codec === codec) : list;
+  if (!list.some((c) => c.codec)) return list;
+  const chosen = list.filter((c) => c.codec === codec);
+  return chosen.length > 0 ? chosen : list;
 }
 
 /** A dropdown to pick H.264 or H.265. Shown only when the releases carry a codec. */
