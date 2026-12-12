@@ -15,6 +15,7 @@ class _AnimeScreenState extends State<AnimeScreen> {
 
   @override
   Widget build(BuildContext context) => BrowsePage(
+        scope: 'anime',
         title: 'Anime',
         future: feed,
         onRetry: () => setState(() { feed = ask('home_feed'); }),

@@ -11,7 +11,7 @@ pub use time::random_seed;
 pub use transport::{HttpTransport, Transport};
 
 use crate::error::{CoreError, ErrorKind, Result};
-use crate::model::{AiringItem, AnimeDetails, AnimeSummary, HomeFeed, Sort};
+use crate::model::{AiringItem, AnimeDetails, AnimeSummary, HomeFeed, Sort, TitlePage};
 use serde_json::{json, Value};
 
 const DAY_SECONDS: i64 = 24 * 60 * 60;
@@ -94,6 +94,11 @@ impl<T: Transport> AniList<T> {
 
     pub async fn details(&self, id: u32) -> Result<AnimeDetails> {
         parse::details(&self.transport.query(&queries::details(), json!({ "id": id })).await?)
+    }
+
+    /// Anime a studio or producer worked on.
+    pub async fn studio_titles(&self, name: &str, page: u32) -> Result<TitlePage> {
+        parse::studio_titles(&self.transport.query(&queries::studio(), json!({ "search": name, "page": page })).await?)
     }
 
     /// Every season of a show, oldest first: follows PREQUEL links back to the first season, then SEQUEL links forward.

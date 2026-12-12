@@ -11,6 +11,7 @@ export type Route =
   | { name: "latest" }
   | { name: "random" }
   | { name: "schedule" }
+  | { name: "credit"; id: number; person: string }
   | { name: "info"; page: "faq" | "terms" | "privacy" }
   | { name: "settings" }
   | { name: "details"; id: number; episode?: number }

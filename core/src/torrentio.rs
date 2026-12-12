@@ -49,14 +49,18 @@ impl<S: JsonSource> SourceProvider for TorrentioProvider<S> {
 
     async fn search(&self, anime: &AnimeSummary, episode: u32) -> Result<Vec<Candidate>> {
         let imdb = imdb_id(anime.id);
-        let url = if anime.format.as_deref() == Some("MOVIE") {
-            format!("{API}/{FILTER}/stream/movie/{imdb}.json")
+        let path = if anime.format.as_deref() == Some("MOVIE") {
+            format!("stream/movie/{imdb}.json")
         } else {
             let (season, number) = split_episode(episode);
-            format!("{API}/{FILTER}/stream/series/{imdb}:{season}:{number}.json")
+            format!("stream/series/{imdb}:{season}:{number}.json")
         };
-        let body = self.source.get(&url).await?;
-        let mut list: Vec<Candidate> = body["streams"].as_array().into_iter().flatten().filter_map(candidate).collect();
+        let read = |body: Value| -> Vec<Candidate> { body["streams"].as_array().into_iter().flatten().filter_map(candidate).collect() };
+        let mut list = read(self.source.get(&format!("{API}/{FILTER}/{path}")).await?);
+        // Some titles only exist in the kinds the quality filter removes. Then everything is better than nothing.
+        if list.is_empty() {
+            list = read(self.source.get(&format!("{API}/{path}")).await?);
+        }
         // The video player cannot decode Dolby or DTS sound, so releases with other sound come first and, when any exist, alone.
         if list.iter().any(|c| !has_unplayable_audio(&c.label)) {
             list.retain(|c| !has_unplayable_audio(&c.label));
@@ -73,7 +77,8 @@ fn candidate(s: &Value) -> Option<Candidate> {
     let hash = s["infoHash"].as_str()?;
     let title = s["title"].as_str()?;
     let label = title.lines().next()?.trim().to_string();
-    let codec = codec_of(s, &label)?.to_string();
+    // Many releases do not name their codec. They are kept, with the codec left empty.
+    let codec = codec_of(s, &label).unwrap_or("").to_string();
     let quality = quality_of(s["name"].as_str().unwrap_or(""), &label);
     let seeders = after(title, "👤").and_then(|t| t.split_whitespace().next()?.parse().ok()).unwrap_or(0);
     let size_bytes = after(title, "💾").and_then(size).unwrap_or(0);

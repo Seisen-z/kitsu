@@ -2,7 +2,7 @@
 
 use crate::error::{CoreError, ErrorKind, Result};
 use crate::model::{
-    Airing, AiringItem, AnimeDetails, AnimeSummary, EpisodeInfo, ExternalLink, HomeFeed, Related,
+    Airing, AiringItem, AnimeDetails, AnimeSummary, EpisodeInfo, ExternalLink, HomeFeed, Related, TitlePage,
 };
 use serde_json::Value;
 
@@ -28,7 +28,8 @@ pub fn summary(m: &Value) -> Result<AnimeSummary> {
         title: english.clone().or_else(|| romaji.clone()).unwrap_or_else(|| "Untitled".to_string()),
         // The subtitle is only useful when it differs from the title.
         title_romaji: romaji.filter(|r| Some(r) != english.as_ref()).filter(|_| english.is_some()),
-        cover_url: str_of(cover, "large"),
+        // The biggest cover AniList has. The small one is about 230 px wide and looks soft on a phone.
+        cover_url: str_of(cover, "extraLarge").or_else(|| str_of(cover, "large")),
         cover_color: str_of(cover, "color"),
         format: str_of(m, "format"),
         episodes: num_of(m, "episodes"),
@@ -158,12 +159,29 @@ pub fn details(data: &Value) -> Result<AnimeDetails> {
         external_links,
         studios,
         producers,
+        cast: Vec::new(),
+        directors: Vec::new(),
+        writers: Vec::new(),
+        networks: Vec::new(),
+        country: None,
+        awards: None,
         trailer_url: trailer_url(&m["trailer"]),
         mal_id: m["idMal"].as_u64().map(|n| n as u32),
         start_date: start_date(&m["startDate"]),
         relations,
         recommendations,
     })
+}
+
+/// The anime of one studio or producer. Adult titles are left out.
+pub fn studio_titles(data: &Value) -> Result<TitlePage> {
+    let media = &data["Studio"]["media"];
+    let items = list(media, "nodes")
+        .iter()
+        .filter(|n| n["isAdult"].as_bool() != Some(true) && n["type"].as_str() != Some("MANGA"))
+        .map(summary_of)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(TitlePage { items, more: media["pageInfo"]["hasNextPage"].as_bool() == Some(true) })
 }
 
 fn summary_of(node: &Value) -> Result<AnimeSummary> {

@@ -11,7 +11,11 @@ class NavItem {
   final IconData selectedIcon;
 }
 
-/// Floating capsule bar. The selected tab sits in a darker capsule with a red icon and label.
+/// How long the highlight takes to glide to the next tab. Eases in and out, no bounce.
+const _glide = Duration(milliseconds: 320);
+const _glideCurve = Curves.easeInOutCubic;
+
+/// Floating capsule bar. One darker capsule slides under the selected tab, whose icon and label turn red.
 class FloatingNav extends StatelessWidget {
   const FloatingNav({super.key, required this.items, required this.index, required this.onSelect});
 
@@ -30,11 +34,29 @@ class FloatingNav extends StatelessWidget {
             borderRadius: BorderRadius.circular(34),
             border: Border.all(color: const Color(0x14FFFFFF)),
           ),
-          child: Row(
-            children: [
-              for (var i = 0; i < items.length; i++)
-                Expanded(child: _Tab(item: items[i], selected: i == index, onTap: () => onSelect(i))),
-            ],
+          child: LayoutBuilder(
+            builder: (context, box) {
+              final width = box.maxWidth / items.length;
+              return Stack(
+                children: [
+                  AnimatedPositioned(
+                    duration: _glide,
+                    curve: _glideCurve,
+                    left: width * index,
+                    top: 0,
+                    bottom: 0,
+                    width: width,
+                    child: DecoratedBox(decoration: BoxDecoration(color: const Color(0xFF0A0A0A), borderRadius: BorderRadius.circular(28))),
+                  ),
+                  Row(
+                    children: [
+                      for (var i = 0; i < items.length; i++)
+                        Expanded(child: _Tab(item: items[i], selected: i == index, onTap: () => onSelect(i))),
+                    ],
+                  ),
+                ],
+              );
+            },
           ),
         ),
       );
@@ -52,22 +74,23 @@ class _Tab extends StatelessWidget {
     final color = selected ? accent : muted;
     return Tappable(
       onTap: onTap,
-      child: AnimatedContainer(
-        duration: snap,
-        curve: Curves.easeOut,
-        decoration: BoxDecoration(color: selected ? const Color(0xFF0A0A0A) : Colors.transparent, borderRadius: BorderRadius.circular(28)),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(selected ? item.selectedIcon : item.icon, size: 24, color: color),
-            const SizedBox(height: 2),
-            AnimatedDefaultTextStyle(
-              duration: snap,
-              style: TextStyle(fontSize: 12, fontWeight: selected ? FontWeight.w600 : FontWeight.w500, color: color),
-              child: Text(item.label),
-            ),
-          ],
-        ),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          TweenAnimationBuilder<Color?>(
+            tween: ColorTween(end: color),
+            duration: _glide,
+            curve: _glideCurve,
+            builder: (_, c, _) => Icon(selected ? item.selectedIcon : item.icon, size: 24, color: c),
+          ),
+          const SizedBox(height: 2),
+          AnimatedDefaultTextStyle(
+            duration: _glide,
+            curve: _glideCurve,
+            style: TextStyle(fontSize: 12, fontWeight: selected ? FontWeight.w600 : FontWeight.w500, color: color),
+            child: Text(item.label),
+          ),
+        ],
       ),
     );
   }

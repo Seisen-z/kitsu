@@ -75,6 +75,14 @@ pub async fn anime_details(state: State<'_, AppState>, id: u32) -> Res<AnimeDeta
 }
 
 #[tauri::command]
+pub async fn credit_titles(state: State<'_, AppState>, id: u32, name: String, page: u32) -> Res<kitsu_core::model::TitlePage> {
+    if is_cinema(id) {
+        return state.cinema.credit_titles(id, &name, page).await;
+    }
+    state.anilist.studio_titles(&name, page).await
+}
+
+#[tauri::command]
 pub async fn cinema_catalog(
     state: State<'_, AppState>,
     kind: CinemaKind,

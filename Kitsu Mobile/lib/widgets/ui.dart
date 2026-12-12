@@ -46,6 +46,7 @@ class Art extends StatelessWidget {
       url!,
       fit: BoxFit.cover,
       alignment: alignment,
+      filterQuality: FilterQuality.medium,
       frameBuilder: (_, child, frame, sync) => sync
           ? child
           : AnimatedOpacity(opacity: frame == null ? 0 : 1, duration: snap, curve: Curves.easeOut, child: child),

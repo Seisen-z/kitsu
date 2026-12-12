@@ -1,19 +1,31 @@
 import 'package:flutter/material.dart';
+import 'package:media_kit/media_kit.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'alerts.dart';
 import 'core.dart';
+import 'downloads.dart';
 import 'screens/anime.dart';
 import 'screens/cinema.dart';
+import 'screens/downloads.dart';
+import 'screens/notifications.dart';
+import 'screens/search.dart';
 import 'screens/settings.dart';
 import 'src/rust/frb_generated.dart';
 import 'theme.dart';
 import 'widgets/nav_bar.dart';
+import 'widgets/ui.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  MediaKit.ensureInitialized();
   await RustLib.init();
   final dir = await getApplicationSupportDirectory();
   await startCore(dir.path);
+  // Picks up downloads that were running when the app closed.
+  downloads.refresh();
+  applyAlerts().catchError((_) {});
+  startOpenChecks();
   runApp(const KitsuApp());
 }
 
@@ -38,7 +50,10 @@ class Shell extends StatefulWidget {
 }
 
 class _ShellState extends State<Shell> {
+  /// The page shown, and the tab the highlight is on. The highlight moves first, so its glide is not
+  /// interrupted by the page being built in the same frame.
   int tab = 0;
+  int navTab = 0;
 
   static const items = [
     NavItem('Anime', Icons.play_circle_outline_rounded, Icons.play_circle_rounded),
@@ -46,6 +61,16 @@ class _ShellState extends State<Shell> {
     NavItem('TV Shows', Icons.live_tv_outlined, Icons.live_tv_rounded),
     NavItem('Settings', Icons.tune_rounded, Icons.tune_rounded),
   ];
+
+  void _select(int i) {
+    if (i == navTab) return;
+    setState(() => navTab = i);
+    Future.delayed(const Duration(milliseconds: 160), () {
+      if (mounted && navTab == i) setState(() => tab = i);
+    });
+  }
+
+  void _open(Widget screen) => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => screen));
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -60,13 +85,48 @@ class _ShellState extends State<Shell> {
                 SettingsScreen(),
               ],
             ),
+            if (tab < 3)
+              Positioned(
+                top: MediaQuery.paddingOf(context).top + 8,
+                right: 8,
+                child: Row(children: [
+                  _TopButton(Icons.notifications_none_rounded, 'Notifications', () => _open(const NotificationsScreen())),
+                  _TopButton(Icons.download_rounded, 'Downloads', () => _open(const DownloadsScreen())),
+                  _TopButton(Icons.search_rounded, 'Search', () => _open(SearchScreen(scope: tab))),
+                ]),
+              ),
             Positioned(
               left: 0,
               right: 0,
               bottom: 0,
-              child: FloatingNav(items: items, index: tab, onSelect: (i) => setState(() => tab = i)),
+              child: RepaintBoundary(child: FloatingNav(items: items, index: navTab, onSelect: _select)),
             ),
           ],
+        ),
+      );
+}
+
+/// A round-cornered icon over the page art, top right.
+class _TopButton extends StatelessWidget {
+  const _TopButton(this.icon, this.label, this.onTap);
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Tappable(
+        onTap: onTap,
+        child: Semantics(
+          button: true,
+          label: label,
+          child: Container(
+            width: 44,
+            height: 44,
+            margin: const EdgeInsets.only(left: 4),
+            decoration: BoxDecoration(color: const Color(0x660E0E0E), borderRadius: BorderRadius.circular(12)),
+            child: Icon(icon, size: 24),
+          ),
         ),
       );
 }

@@ -2,12 +2,15 @@ import 'package:flutter/material.dart';
 
 import '../format.dart';
 import '../theme.dart';
+import 'download_button.dart';
 import 'ui.dart';
 
 /// One episode: thumbnail, title, and a note. Not-yet-aired rows are muted and do nothing.
 class EpisodeRow extends StatelessWidget {
-  const EpisodeRow({super.key, required this.episode, required this.cinema, required this.onTap});
+  const EpisodeRow({super.key, required this.anime, required this.episode, required this.cinema, required this.onTap});
 
+  /// The show this episode belongs to, so it can be downloaded.
+  final Json anime;
   final Json episode;
   final bool cinema;
   final VoidCallback onTap;
@@ -52,6 +55,7 @@ class EpisodeRow extends StatelessWidget {
                 ],
               ),
             ),
+            if (aired) DownloadButton(anime: anime, episode: number),
           ],
         ),
       ),

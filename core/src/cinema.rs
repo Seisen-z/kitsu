@@ -3,11 +3,16 @@
 //! watchlist and watch history can hold both kinds side by side.
 
 use crate::error::{CoreError, ErrorKind, Result};
-use crate::model::{Airing, AnimeDetails, AnimeSummary, EpisodeInfo};
+use crate::model::{Airing, AnimeDetails, AnimeSummary, EpisodeInfo, TitlePage};
 use serde_json::Value;
 use std::time::Duration;
 
 const CATALOG: &str = "https://v3-cinemeta.strem.io";
+/// Wikidata knows the production companies and networks, which Cinemeta does not.
+const FACTS: &str = "https://query.wikidata.org/sparql?format=json&query=";
+/// Cast, director, writer, creator, production company and network.
+const CREDIT: &str = "wdt:P161|wdt:P57|wdt:P58|wdt:P170|wdt:P272|wdt:P449";
+const CREDIT_PAGE: usize = 30;
 /// Cinema ids start here. `BASE + 903747` is IMDb `tt0903747`.
 pub const BASE: u32 = 2_000_000_000;
 /// Cinemeta returns 50 titles per page.
@@ -86,7 +91,7 @@ impl HttpJson {
     /// `idle` is how long the catalog may go quiet; `total` caps the whole download. Series pages
     /// carry every episode, so they are big and a phone connection needs more than a few seconds.
     fn with_timeouts(idle: Duration, total: Duration) -> Self {
-        let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).read_timeout(idle).timeout(total).build().expect("http client");
+        let client = reqwest::Client::builder().user_agent("Kitsu/0.1").connect_timeout(Duration::from_secs(10)).read_timeout(idle).timeout(total).build().expect("http client");
         Self { client }
     }
 }
@@ -99,7 +104,7 @@ impl Default for HttpJson {
 
 impl JsonSource for HttpJson {
     async fn get(&self, url: &str) -> Result<Value> {
-        let res = self.client.get(url).send().await.map_err(|e| CoreError::new(ErrorKind::Network, format!("Could not reach the movie catalog: {e}")))?;
+        let res = self.client.get(url).send().await.map_err(|e| CoreError::new(ErrorKind::Network, format!("Could not reach the movie catalog: {}", e.without_url())))?;
         match res.status().as_u16() {
             429 => return Err(CoreError::new(ErrorKind::RateLimited, "The movie catalog is busy. Try again soon")),
             404 => return Err(CoreError::new(ErrorKind::NotFound, "Not found")),
@@ -173,7 +178,7 @@ impl<S: JsonSource> Cinema<S> {
         let imdb = imdb_id(id);
         // The id alone does not say movie or series, so ask for both at once and take the movie first.
         let url = |kind: Kind| format!("{CATALOG}/meta/{}/{imdb}.json", kind.path());
-        let (movie, series) = futures_util::future::join(self.source.get(&url(Kind::Movie)), self.source.get(&url(Kind::Series))).await;
+        let (movie, series, companies) = futures_util::future::join3(self.source.get(&url(Kind::Movie)), self.source.get(&url(Kind::Series)), self.companies(&imdb)).await;
         // Cinemeta can answer with a different title when the type is wrong, so check type and id.
         let usable = |kind: Kind, reply: Result<Value>| match reply {
             Ok(body) if body["meta"]["type"] == kind.path() && body["meta"]["id"] == imdb.as_str() => Ok(Some(body)),
@@ -192,10 +197,72 @@ impl<S: JsonSource> Cinema<S> {
             (None, Some(_), Some(_)) => has_episodes,
             (_, None, None) => return Err(CoreError::new(ErrorKind::NotFound, "Title not found")),
         };
-        if pick_series {
-            return details(&series.unwrap()["meta"], Kind::Series, now);
+        let mut found = if pick_series {
+            details(&series.unwrap()["meta"], Kind::Series, now)?
+        } else {
+            details(&movie.unwrap()["meta"], Kind::Movie, now)?
+        };
+        (found.studios, found.networks) = companies;
+        Ok(found)
+    }
+
+    /// (production companies, networks). Extra information, so a slow or failed lookup just leaves them out.
+    async fn companies(&self, imdb: &str) -> (Vec<String>, Vec<String>) {
+        let query = format!(
+            "SELECT ?p ?cLabel WHERE {{ ?w wdt:P345 \"{imdb}\". VALUES ?p {{ wdt:P272 wdt:P449 }} ?w ?p ?c. \
+SERVICE wikibase:label {{ bd:serviceParam wikibase:language \"en,mul\". }} }}"
+        );
+        let mut found = (Vec::new(), Vec::new());
+        let url = format!("{FACTS}{}", encode(&query));
+        let Ok(Ok(body)) = tokio::time::timeout(Duration::from_secs(5), self.source.get(&url)).await else { return found };
+        for row in body["results"]["bindings"].as_array().into_iter().flatten() {
+            let Some(name) = text(&row["cLabel"]["value"]) else { continue };
+            let list = if row["p"]["value"].as_str().is_some_and(|p| p.ends_with("P449")) { &mut found.1 } else { &mut found.0 };
+            if !list.contains(&name) {
+                list.push(name);
+            }
         }
-        return details(&movie.unwrap()["meta"], Kind::Movie, now);
+        found
+    }
+
+    /// Movies and shows that a person or company named on title `id` worked on, best known first.
+    pub async fn credit_titles(&self, id: u32, name: &str, page: u32) -> Result<TitlePage> {
+        let name: String = name.chars().filter(|c| !matches!(c, '"' | '\\' | '\n' | '\r')).collect();
+        let offset = page.saturating_sub(1) as usize * CREDIT_PAGE;
+        // Names repeat, so first take the one credited on this title. Wikidata does not list
+        // every actor on every title, so failing that, take anyone by the name.
+        // Many names are stored once for all languages ("mul") rather than as English.
+        let either = format!("VALUES ?name {{ \"{name}\"@en \"{name}\"@mul }}");
+        let here = format!("{either} ?t wdt:P345 \"{}\". ?t {CREDIT} ?c. ?c rdfs:label|skos:altLabel ?name.", imdb_id(id));
+        let anywhere = format!("{either} ?c rdfs:label ?name.");
+        let mut rows = self.credit_rows(&here, offset).await?;
+        if rows.is_empty() {
+            rows = self.credit_rows(&anywhere, offset).await?;
+        }
+        let more = rows.len() == CREDIT_PAGE;
+        let mut known = self.kinds.lock().unwrap_or_else(|e| e.into_inner());
+        let mut items = Vec::new();
+        for row in &rows {
+            let Some((item, kind)) = credit(row) else { continue };
+            if items.iter().all(|a: &AnimeSummary| a.id != item.id) {
+                known.insert(item.id, kind);
+                items.push(item);
+            }
+        }
+        Ok(TitlePage { items, more })
+    }
+
+    async fn credit_rows(&self, who: &str, offset: usize) -> Result<Vec<Value>> {
+        let query = format!(
+            "SELECT ?imdb ?wLabel ?tv ?date ?n WHERE {{ \
+{{ SELECT ?w ?imdb ?n (MIN(?d) AS ?date) WHERE {{ {who} ?w {CREDIT} ?c; wdt:P345 ?imdb; wikibase:sitelinks ?n. \
+FILTER(STRSTARTS(?imdb, \"tt\")) FILTER NOT EXISTS {{ ?w wdt:P31 wd:Q21191270 }} OPTIONAL {{ ?w wdt:P577|wdt:P580 ?d }} }} \
+GROUP BY ?w ?imdb ?n ORDER BY DESC(?n) ?imdb LIMIT {CREDIT_PAGE} OFFSET {offset} }} \
+BIND(EXISTS {{ ?w wdt:P31/wdt:P279* wd:Q5398426 }} AS ?tv) \
+SERVICE wikibase:label {{ bd:serviceParam wikibase:language \"en,mul\". }} }} ORDER BY DESC(?n) ?imdb"
+        );
+        let body = self.source.get(&format!("{FACTS}{}", encode(&query))).await?;
+        Ok(body["results"]["bindings"].as_array().cloned().unwrap_or_default())
     }
 }
 
@@ -209,6 +276,11 @@ fn text(v: &Value) -> Option<String> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)
 }
 
+/// Cinemeta lists pictures at the small and medium sizes. The same address with `large` is sharper.
+fn bigger(url: &str) -> String {
+    url.replace("/poster/small/", "/poster/large/").replace("/poster/medium/", "/poster/large/").replace("/background/small/", "/background/large/").replace("/background/medium/", "/background/large/")
+}
+
 fn summary(m: &Value, kind: Kind) -> Option<AnimeSummary> {
     let id = local_id(m["imdb_id"].as_str().or_else(|| m["id"].as_str())?)?;
     let genres = m["genres"].as_array().or_else(|| m["genre"].as_array());
@@ -216,7 +288,7 @@ fn summary(m: &Value, kind: Kind) -> Option<AnimeSummary> {
         id,
         title: text(&m["name"])?,
         title_romaji: None,
-        cover_url: text(&m["poster"]),
+        cover_url: text(&m["poster"]).map(|p| bigger(&p)),
         cover_color: None,
         format: Some(if kind == Kind::Movie { "MOVIE" } else { "TV" }.into()),
         episodes: None,
@@ -225,10 +297,31 @@ fn summary(m: &Value, kind: Kind) -> Option<AnimeSummary> {
         score: m["imdbRating"].as_str().and_then(|r| r.parse::<f64>().ok()).map(|r| (r * 10.0).round() as u32),
         season: None,
         year: text(&m["year"]).or_else(|| text(&m["releaseInfo"])).and_then(|y| y.chars().take(4).collect::<String>().parse().ok()),
-        banner_url: text(&m["background"]),
+        banner_url: text(&m["background"]).map(|p| bigger(&p)),
         synopsis: text(&m["description"]),
         genres: genres.into_iter().flatten().filter_map(|g| g.as_str().map(String::from)).collect(),
     })
+}
+
+/// One Wikidata row as a poster card.
+fn credit(row: &Value) -> Option<(AnimeSummary, Kind)> {
+    let imdb = row["imdb"]["value"].as_str()?;
+    let id = local_id(imdb)?;
+    let kind = if row["tv"]["value"] == "true" { Kind::Series } else { Kind::Movie };
+    let item = AnimeSummary {
+        id,
+        title: text(&row["wLabel"]["value"])?,
+        cover_url: Some(format!("https://images.metahub.space/poster/medium/{imdb}/img")),
+        format: Some(if kind == Kind::Movie { "MOVIE" } else { "TV" }.into()),
+        year: row["date"]["value"].as_str().and_then(|d| d.get(..4)?.parse().ok()),
+        ..Default::default()
+    };
+    Some((item, kind))
+}
+
+/// A list of names, whether Cinemeta sent a list or nothing.
+fn names(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(text).collect()
 }
 
 fn details(m: &Value, kind: Kind, now: i64) -> Result<AnimeDetails> {
@@ -245,10 +338,14 @@ fn details(m: &Value, kind: Kind, now: i64) -> Result<AnimeDetails> {
     } else {
         let mut videos: Vec<&Value> = m["videos"].as_array().into_iter().flatten().filter(|v| v["season"].as_u64().unwrap_or(0) > 0).collect();
         videos.sort_by_key(|v| (v["season"].as_u64(), v["episode"].as_u64().or(v["number"].as_u64())));
-        for v in videos {
+        // An episode with no date counts as aired only when a later one has aired, or the show has no dates at all.
+        let day = |v: &Value| v["released"].as_str().and_then(parse_day);
+        let last_aired = videos.iter().rposition(|v| day(v).is_some_and(|d| d <= today));
+        let dated = videos.iter().any(|v| day(v).is_some());
+        for (i, v) in videos.into_iter().enumerate() {
             let (Some(season), Some(ep)) = (v["season"].as_u64(), v["episode"].as_u64().or(v["number"].as_u64())) else { continue };
             let released = v["released"].as_str().and_then(parse_day);
-            let aired = released.map_or(true, |d| d <= today);
+            let aired = released.map_or(!dated || last_aired.is_some_and(|l| i < l), |d| d <= today);
             let number = episode_number(season as u32, ep as u32);
             if !aired && next_airing.is_none() {
                 next_airing = released.map(|d| Airing { episode: number, airs_at: d * 86_400 });
@@ -258,6 +355,14 @@ fn details(m: &Value, kind: Kind, now: i64) -> Result<AnimeDetails> {
         sum.episodes = Some(episode_list.len() as u32);
     }
 
+    if kind == Kind::Series {
+        sum.status = match m["status"].as_str() {
+            Some("Ended") => Some("FINISHED".into()),
+            Some("Continuing") => Some("RELEASING".into()),
+            _ => None,
+        };
+    }
+
     let trailer_url = m["trailerStreams"].as_array().and_then(|t| t.first()).and_then(|t| t["ytId"].as_str()).map(|id| format!("https://www.youtube.com/watch?v={id}"));
     Ok(AnimeDetails {
         summary: sum,
@@ -265,7 +370,13 @@ fn details(m: &Value, kind: Kind, now: i64) -> Result<AnimeDetails> {
         episode_list,
         external_links: Vec::new(),
         studios: Vec::new(),
-        producers: m["director"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(String::from)).collect(),
+        producers: Vec::new(),
+        cast: names(&m["cast"]),
+        directors: names(&m["director"]),
+        writers: names(&m["writer"]),
+        networks: Vec::new(),
+        country: text(&m["country"]),
+        awards: text(&m["awards"]),
         trailer_url,
         mal_id: None,
         start_date: m["released"].as_str().map(|r| r.chars().take(10).collect()),
@@ -312,6 +423,20 @@ mod tests {
 
     fn fake(replies: Vec<Result<Value>>) -> Cinema<Fake> {
         Cinema::with_source(Fake { replies, seen: Mutex::new(vec![]) })
+    }
+
+    #[tokio::test]
+    async fn a_name_lists_titles_and_looks_wider_when_this_title_does_not_credit_it() {
+        let row = |imdb: &str, tv: &str| json!({ "imdb": { "value": imdb }, "wLabel": { "value": imdb }, "tv": { "value": tv }, "date": { "value": "2008-01-20T00:00:00Z" } });
+        let c = fake(vec![
+            Ok(json!({ "results": { "bindings": [] } })),
+            Ok(json!({ "results": { "bindings": [row("tt0903747", "true"), row("nm0000001", "false"), row("tt0816692", "false")] } })),
+        ]);
+        let page = c.credit_titles(BASE + 1, "A \"quoted\" name", 1).await.unwrap();
+        assert_eq!(page.items.iter().map(|a| (a.id, a.format.as_deref(), a.year)).collect::<Vec<_>>(), [(BASE + 903747, Some("TV"), Some(2008)), (BASE + 816692, Some("MOVIE"), Some(2008))]);
+        assert!(!page.more);
+        // Quotes in a name cannot break out of the query.
+        assert!(c.source.seen.lock().unwrap()[0].contains(&encode("\"A quoted name\"@en")));
     }
 
     #[test]

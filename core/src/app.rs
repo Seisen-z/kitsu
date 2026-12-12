@@ -61,6 +61,12 @@ impl App {
                 json(if is_cinema(id) { self.cinema.details(id, now).await? } else { self.anilist.details(id).await? })
             }
             "anime_seasons" => json(self.anilist.seasons(arg(&args, "id")?).await?),
+            "credit_titles" => {
+                let id: u32 = arg(&args, "id")?;
+                let name: String = arg(&args, "name")?;
+                let page: u32 = arg(&args, "page")?;
+                json(if is_cinema(id) { self.cinema.credit_titles(id, &name, page).await? } else { self.anilist.studio_titles(&name, page).await? })
+            }
             "cinema_catalog" => {
                 let kind: CinemaKind = arg(&args, "kind")?;
                 let order: CinemaOrder = arg(&args, "order")?;
@@ -88,6 +94,16 @@ impl App {
             }
             "subtitle_tracks" => json(self.playback.subtitle_tracks(&arg::<String>(&args, "stream_id")?).await),
             "subtitle_cues" => json(self.playback.subtitle_cues(&arg::<String>(&args, "stream_id")?, arg(&args, "track")?, arg(&args, "from")?).await),
+            "download_start" => {
+                self.playback.download_start(arg(&args, "anime")?, arg(&args, "episode")?, &arg::<String>(&args, "magnet")?).await?;
+                Ok(Value::Null)
+            }
+            "download_list" => json(self.playback.download_list().await),
+            "download_remove" => {
+                self.playback.download_remove(arg(&args, "anime_id")?, arg(&args, "episode")?).await;
+                Ok(Value::Null)
+            }
+            "download_bytes" => json(self.playback.download_bytes()),
             "storage_bytes" => json(self.playback.storage_bytes().await),
             "clear_storage" => json(self.playback.clear_storage().await),
             "continue_list" => json(self.db().continue_list(arg(&args, "limit")?, arg(&args, "scope")?)?),

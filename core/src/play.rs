@@ -34,6 +34,7 @@ pub struct AudioFallback {
 }
 
 pub struct Playback {
+    downloads: crate::downloads::Downloads,
     server: StreamServer,
     torrents: OnceCell<TorrentEngine>,
     download_dir: PathBuf,
@@ -51,7 +52,8 @@ pub struct Playback {
 
 impl Playback {
     pub async fn start(db: SharedDb, download_dir: PathBuf) -> Result<Self> {
-        Ok(Self { server: StreamServer::start().await?, torrents: OnceCell::new(), download_dir, db, scans: Mutex::default(), titles: Mutex::default(), listings: Mutex::default(), downloaded: Mutex::default(), stream_video: Mutex::default(), video_users: Mutex::default() })
+        let saved = download_dir.with_file_name("saved");
+        Ok(Self { downloads: crate::downloads::Downloads::new(db.clone(), saved), server: StreamServer::start().await?, torrents: OnceCell::new(), download_dir, db, scans: Mutex::default(), titles: Mutex::default(), listings: Mutex::default(), downloaded: Mutex::default(), stream_video: Mutex::default(), video_users: Mutex::default() })
     }
 
     /// Opens a pasted magnet or URL for one episode. The torrent engine starts on first use.
@@ -219,6 +221,27 @@ impl Playback {
         self.server.get(stream_id)?.ready()
     }
 
+    /// Starts downloading one episode or movie to keep.
+    pub async fn download_start(&self, anime: serde_json::Value, episode: u32, magnet: &str) -> Result<()> {
+        let engine = self.torrents.get_or_try_init(|| TorrentEngine::start(&self.download_dir)).await?.clone();
+        self.downloads.start(engine, anime, episode, magnet.to_string())
+    }
+
+    /// All downloads with their progress. Resumes unfinished ones after a restart.
+    pub async fn download_list(&self) -> Vec<serde_json::Value> {
+        let engine = if self.downloads.unfinished() { self.torrents.get_or_try_init(|| TorrentEngine::start(&self.download_dir)).await.ok().cloned() } else { self.torrents.get().cloned() };
+        self.downloads.list(engine).await
+    }
+
+    pub async fn download_remove(&self, anime_id: u64, episode: u32) {
+        self.downloads.remove(self.torrents.get().cloned(), anime_id, episode).await;
+    }
+
+    /// Bytes used by downloads kept on purpose.
+    pub fn download_bytes(&self) -> u64 {
+        self.downloads.bytes()
+    }
+
     /// Bytes the app is storing for videos.
     pub async fn storage_bytes(&self) -> u64 {
         let dir = self.download_dir.clone();
@@ -227,7 +250,8 @@ impl Playback {
 
     /// Deletes every stored video that is not playing right now. Returns the bytes left.
     pub async fn clear_storage(&self) -> u64 {
-        let busy: Vec<usize> = self.video_users.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, n)| **n > 0).map(|(id, _)| *id).collect();
+        let mut busy: Vec<usize> = self.video_users.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, n)| **n > 0).map(|(id, _)| *id).collect();
+        busy.extend(self.downloads.active_ids());
         if let Some(engine) = self.torrents.get() {
             for id in engine.ids().into_iter().filter(|id| !busy.contains(id)) {
                 engine.remove(id).await;

@@ -30,7 +30,8 @@ export function useCodec(): [Codec, (c: Codec) => void] {
  * chosen codec, everything it has is shown instead of an empty list. */
 export function byCodec(list: Candidate[], codec: Codec): Candidate[] {
   if (!list.some((c) => c.codec)) return list;
-  const chosen = list.filter((c) => c.codec === codec);
+  // Releases that do not name a codec stay in the list with the chosen one.
+  const chosen = list.filter((c) => c.codec === codec || !c.codec);
   return chosen.length > 0 ? chosen : list;
 }
 

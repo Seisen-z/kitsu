@@ -1,11 +1,11 @@
 //! GraphQL documents. Fields match `parse.rs`.
 
 /// What a poster card needs.
-const LIGHT: &str = "id title { romaji english } coverImage { large color } \
+const LIGHT: &str = "id title { romaji english } coverImage { extraLarge large color } \
 format episodes status averageScore season seasonYear";
 
 /// Light fields plus what Home, Schedule and Details show: banner, synopsis and genres.
-const RICH: &str = "id title { romaji english } coverImage { large color } \
+const RICH: &str = "id title { romaji english } coverImage { extraLarge large color } \
 format episodes status averageScore season seasonYear bannerImage description(asHtml: false) genres";
 
 pub fn search() -> String {
@@ -29,6 +29,15 @@ streamingEpisodes {{ title thumbnail }} \
 studios {{ edges {{ isMain node {{ name isAnimationStudio }} }} }} \
 relations {{ edges {{ relationType node {{ {LIGHT} type }} }} }} \
 recommendations(perPage: 12, sort: RATING_DESC) {{ nodes {{ mediaRecommendation {{ {LIGHT} }} }} }} }} }}"
+    )
+}
+
+/// Titles a studio or producer worked on, most popular first.
+pub fn studio() -> String {
+    format!(
+        "query ($search: String, $page: Int) {{ Studio(search: $search) {{ \
+media(sort: POPULARITY_DESC, page: $page, perPage: 25) {{ pageInfo {{ hasNextPage }} \
+nodes {{ {LIGHT} type isAdult }} }} }} }}"
     )
 }
 

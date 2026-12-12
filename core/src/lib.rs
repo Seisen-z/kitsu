@@ -4,6 +4,7 @@ pub mod anilist;
 pub mod app;
 pub mod cinema;
 pub mod db;
+pub mod downloads;
 pub mod error;
 pub mod link;
 pub mod model;

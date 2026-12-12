@@ -109,6 +109,7 @@ pub fn run() {
             commands::anime_details,
             commands::anime_seasons,
             commands::cinema_catalog,
+            commands::credit_titles,
             commands::skip_times,
             commands::file_skip_times,
             commands::subtitle_tracks,

@@ -25,6 +25,7 @@ class _CinemaScreenState extends State<CinemaScreen> {
 
   @override
   Widget build(BuildContext context) => BrowsePage(
+        scope: widget.kind == 'Movie' ? 'movies' : 'shows',
         title: widget.title,
         future: rows,
         onRetry: () => setState(() { rows = _load(); }),

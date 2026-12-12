@@ -1,0 +1,105 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:workmanager/workmanager.dart';
+
+import 'core.dart';
+import 'src/rust/frb_generated.dart';
+
+/// Tells you when an episode of a show on your Watching list comes out, even with the app closed.
+/// Android runs a short check about every 15 minutes (its smallest interval) and shows a notification.
+/// The rule is the one the PC app uses: an episode that aired since the last check.
+const _setting = 'notify_episodes';
+const _task = 'kitsu-episode-alerts';
+
+final _plugin = FlutterLocalNotificationsPlugin();
+bool _ready = false;
+
+Future<void> _initNotifications() async {
+  if (_ready) return;
+  await _plugin.initialize(settings: const InitializationSettings(android: AndroidInitializationSettings('@mipmap/ic_launcher')));
+  _ready = true;
+}
+
+const _details = NotificationDetails(
+  android: AndroidNotificationDetails('episodes', 'New episodes', channelDescription: 'Tells you when an episode on your Watching list is out', importance: Importance.high, priority: Priority.high),
+);
+
+/// Asks Android for the right to show alerts. True when alerts can be shown.
+Future<bool> allowAlerts() async {
+  await _initNotifications();
+  final android = _plugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+  return await android?.requestNotificationsPermission() ?? true;
+}
+
+Future<void> testAlert() async {
+  await _initNotifications();
+  await _plugin.show(id: 0, title: 'Kitsu', body: 'Alerts are on. You will be told when a new episode is out.', notificationDetails: _details);
+}
+
+/// Looks for episodes that aired since the last check and notifies for each one on the Watching list.
+Future<void> checkEpisodes() async {
+  if (await ask('get_setting', {'key': _setting}) != 'on') return;
+  await _initNotifications();
+  final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+  final last = int.tryParse(await ask('get_setting', {'key': 'notify_last'}) as String? ?? '') ?? now;
+  final watching = {for (final e in (await ask('watchlist', {'status': 'Watching'})) as List<dynamic>) ((e as Map)['anime'] as Map)['id']};
+  if (watching.isNotEmpty) {
+    final schedule = (await ask('airing_schedule')) as List<dynamic>;
+    for (final s in schedule.cast<Map<String, dynamic>>()) {
+      final anime = s['anime'] as Map<String, dynamic>;
+      final airing = s['airing'] as Map<String, dynamic>;
+      final at = airing['airs_at'] as int;
+      if (watching.contains(anime['id']) && at <= now && at > last) {
+        await _plugin.show(id: (anime['id'] as int) * 1000 + (airing['episode'] as int) % 1000, title: anime['title'] as String, body: 'Episode ${airing['episode']} is out now', notificationDetails: _details);
+      }
+    }
+  }
+  await ask('set_setting', {'key': 'notify_last', 'value': '$now'});
+}
+
+/// Runs in the background, with the app closed. It opens the core the same way the app does.
+@pragma('vm:entry-point')
+void alertsDispatcher() {
+  Workmanager().executeTask((task, input) async {
+    try {
+      WidgetsFlutterBinding.ensureInitialized();
+      await RustLib.init();
+      final dir = await getApplicationSupportDirectory();
+      await startCore(dir.path);
+      await checkEpisodes();
+    } catch (_) {
+      // The next scheduled check tries again.
+    }
+    return true;
+  });
+}
+
+/// Turns the background check on or off to match the setting. Safe to call more than once.
+Future<void> applyAlerts() async {
+  final on = await ask('get_setting', {'key': _setting}) == 'on';
+  await Workmanager().initialize(alertsDispatcher);
+  if (on) {
+    await Workmanager().registerPeriodicTask(_task, _task, frequency: const Duration(minutes: 15), constraints: Constraints(networkType: NetworkType.connected), existingWorkPolicy: ExistingPeriodicWorkPolicy.keep);
+  } else {
+    await Workmanager().cancelByUniqueName(_task);
+  }
+}
+
+/// Called when the switch changes. Starts counting from now, so old episodes are not announced.
+Future<void> setAlerts(bool on) async {
+  await ask('set_setting', {'key': _setting, 'value': on ? 'on' : 'off'});
+  if (on) await ask('set_setting', {'key': 'notify_last', 'value': '${DateTime.now().millisecondsSinceEpoch ~/ 1000}'});
+  await applyAlerts();
+}
+
+Timer? _open;
+
+/// While the app is open it also checks every few minutes, so an alert does not wait for Android's schedule.
+void startOpenChecks() {
+  _open?.cancel();
+  _open = Timer.periodic(const Duration(minutes: 3), (_) => checkEpisodes().catchError((_) {}));
+  checkEpisodes().catchError((_) {});
+}

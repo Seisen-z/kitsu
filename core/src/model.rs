@@ -64,6 +64,19 @@ pub struct AnimeDetails {
     pub external_links: Vec<ExternalLink>,
     pub studios: Vec<String>,
     pub producers: Vec<String>,
+    /// Movies and shows only, as are the fields down to `awards`.
+    #[serde(default)]
+    pub cast: Vec<String>,
+    #[serde(default)]
+    pub directors: Vec<String>,
+    #[serde(default)]
+    pub writers: Vec<String>,
+    #[serde(default)]
+    pub networks: Vec<String>,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub awards: Option<String>,
     pub trailer_url: Option<String>,
     /// MyAnimeList id, used to look up skip times.
     #[serde(default)]
@@ -187,4 +200,11 @@ mod tests {
         }
         assert_eq!(WatchStatus::parse("nope"), None);
     }
+}
+
+/// One page of the titles a studio, company or person worked on.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TitlePage {
+    pub items: Vec<AnimeSummary>,
+    pub more: bool,
 }

@@ -53,7 +53,10 @@ export function LastWatched({ scope }: { scope: "anime" | "movies" | "shows" }) 
       {items.map((c) => (
         <Card key={c.anime.id} item={c} onOpen={() => {
           const saved = savedMirror(c.anime.id, c.episode);
-          nav.go(saved ? { name: "player", anime: c.anime, episode: c.episode, input: saved } : { name: "details", id: c.anime.id, episode: c.episode });
+          if (!saved) return nav.go({ name: "details", id: c.anime.id, episode: c.episode });
+          // The title's page goes underneath the player, so Back lands there and not on Home.
+          nav.go({ name: "details", id: c.anime.id });
+          nav.go({ name: "player", anime: c.anime, episode: c.episode, input: saved });
         }} />
       ))}
     </Carousel>

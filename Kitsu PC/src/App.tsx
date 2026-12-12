@@ -6,6 +6,7 @@ import { UpdateWatcher } from "./updates";
 import { NavProvider, useNav } from "./nav";
 import { Discover } from "./screens/Discover";
 import { Cinema } from "./screens/Cinema";
+import { Credit } from "./screens/Credit";
 import { Movies } from "./screens/Movies";
 import { Info } from "./screens/Info";
 import { Latest } from "./screens/Latest";
@@ -32,6 +33,7 @@ function Screen() {
     case "schedule": return <Schedule />;
     case "watchlist": return <Watchlist />;
     case "settings": return <Settings />;
+    case "credit": return <Credit key={route.person} id={route.id} name={route.person} />;
     case "details": return <Details key={route.id} id={route.id} episode={route.episode} />;
     case "player": return <Player key={`${route.episode}-${route.input}`} anime={route.anime} episode={route.episode} input={route.input} />;
   }

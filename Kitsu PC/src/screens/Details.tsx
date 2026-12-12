@@ -1,6 +1,6 @@
 import { Cover } from "../components/Cover";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState, type ReactNode } from "react";
 import { api, toCoreError } from "../api";
 import { EpisodeCard, EpisodeGrid } from "../components/EpisodeCard";
 import { PosterCard, PosterGrid } from "../components/PosterCard";
@@ -103,13 +103,32 @@ function Releases({ details, episode }: { details: AnimeDetails; episode: number
   );
 }
 
-function InfoRow({ label, value }: { label: string; value: string | null | undefined }) {
+function InfoRow({ label, value }: { label: string; value: ReactNode }) {
   if (!value) return null;
   return (
     <div className="flex justify-between gap-4 border-b border-divider py-2.5 text-body">
       <span className="text-text-muted">{label}</span>
-      <span className="text-right font-medium">{value}</span>
+      <span className="min-w-0 text-right font-medium">{value}</span>
     </div>
+  );
+}
+
+/** A row of names. Each opens everything that person or company worked on. */
+function CreditRow({ label, id, names = [] }: { label: string; id: number; names?: string[] }) {
+  const nav = useNav();
+  if (names.length === 0) return null;
+  return (
+    <InfoRow
+      label={label}
+      value={names.slice(0, 6).map((n, i) => (
+        <Fragment key={n}>
+          {i > 0 && ", "}
+          <button onClick={() => nav.go({ name: "credit", id, person: n })} className="text-right hover:text-accent hover:underline">
+            {n}
+          </button>
+        </Fragment>
+      ))}
+    />
   );
 }
 
@@ -203,8 +222,15 @@ export function Details({ id, episode }: { id: number; episode?: number }) {
                 <InfoRow label="Episodes" value={s!.episodes ? String(s!.episodes) : null} />
                 <InfoRow label="Season" value={s!.season ? `${titleCase(s!.season)} ${s!.year ?? ""}`.trim() : null} />
                 <InfoRow label="Premiered" value={dateLabel(d.start_date)} />
-                <InfoRow label="Studio" value={d.studios.join(", ")} />
-                <InfoRow label="Producers" value={d.producers.slice(0, 3).join(", ")} />
+                <CreditRow label="Studio" id={id} names={d.studios} />
+                <CreditRow label="Producers" id={id} names={d.producers} />
+                <CreditRow label="Network" id={id} names={d.networks} />
+                <CreditRow label="Cast" id={id} names={d.cast} />
+                <CreditRow label="Director" id={id} names={d.directors} />
+                <CreditRow label="Writers" id={id} names={d.writers} />
+                <InfoRow label="Runtime" value={isCinema(s!) && d.episode_list[0]?.duration_min ? `${d.episode_list[0].duration_min} min` : null} />
+                <InfoRow label="Country" value={d.country} />
+                <InfoRow label="Awards" value={d.awards} />
               </div>
             )}
           </aside>

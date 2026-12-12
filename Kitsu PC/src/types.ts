@@ -56,6 +56,13 @@ export interface AnimeDetails {
   external_links: ExternalLink[];
   studios: string[];
   producers: string[];
+  /** Movies and shows only, as are the fields down to `awards`. */
+  cast: string[];
+  directors: string[];
+  writers: string[];
+  networks: string[];
+  country: string | null;
+  awards: string | null;
   trailer_url: string | null;
   mal_id: number | null;
   /** ISO date, such as 2026-09-27. */
@@ -165,4 +172,9 @@ export interface Filters {
   genre: string | null;
   format: string | null;
   sort: Sort | null;
+}
+
+export interface TitlePage {
+  items: AnimeSummary[];
+  more: boolean;
 }

@@ -4,11 +4,13 @@ import '../core.dart';
 import '../format.dart';
 import '../playback.dart';
 import '../theme.dart';
+import '../widgets/download_button.dart';
 import '../widgets/episode_row.dart';
 import '../widgets/shelf.dart';
 import '../widgets/state.dart';
 import '../widgets/synopsis.dart';
 import '../widgets/ui.dart';
+import 'credit.dart';
 
 /// Details for an anime, movie or TV show. Shows what the summary already has
 /// at once, then fills in episodes and related titles when the core answers.
@@ -39,6 +41,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
                 SliverToBoxAdapter(child: _Header(item: item)),
                 SliverToBoxAdapter(child: _Actions(item: item, episodes: episodes, ready: d != null)),
                 if (item['synopsis'] != null) SliverToBoxAdapter(child: Synopsis(text: item['synopsis'] as String)),
+                if (d != null) SliverToBoxAdapter(child: _Info(details: d, id: item['id'] as int)),
                 ..._episodes(item, s, episodes),
                 if (d != null) ..._shelves(d),
                 SliverToBoxAdapter(child: SizedBox(height: MediaQuery.paddingOf(context).bottom + 32)),
@@ -79,10 +82,11 @@ class _DetailsScreenState extends State<DetailsScreen> {
     }
     final cinema = isCinema(item);
     return [
-      SectionTitle('Episodes  ·  ${episodes.length}'),
+      SliverToBoxAdapter(child: SectionTitle('Episodes  ·  ${episodes.length}')),
       SliverList.builder(
         itemCount: episodes.length,
         itemBuilder: (context, i) => EpisodeRow(
+          anime: item,
           episode: episodes[i],
           cinema: cinema,
           onTap: () => playEpisode(context, item, episodes[i]['number'] as int),
@@ -176,6 +180,60 @@ class _Header extends StatelessWidget {
   }
 }
 
+/// Who made it. Every name opens the other titles they worked on.
+class _Info extends StatelessWidget {
+  const _Info({required this.details, required this.id});
+
+  final Json details;
+  final int id;
+
+  List<String> _names(String key) => (details[key] as List<dynamic>? ?? const []).cast<String>().take(6).toList();
+
+  Widget _row(String label, Widget value) => Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          SizedBox(width: 88, child: Padding(padding: const EdgeInsets.only(top: 6), child: Text(label, style: const TextStyle(color: muted, fontSize: 13)))),
+          Expanded(child: value),
+        ]),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final rows = <Widget>[
+      for (final (label, key) in const [
+        ('Studio', 'studios'),
+        ('Producers', 'producers'),
+        ('Network', 'networks'),
+        ('Cast', 'cast'),
+        ('Director', 'directors'),
+        ('Writers', 'writers'),
+      ])
+        if (_names(key).isNotEmpty)
+          _row(
+            label,
+            Wrap(spacing: 6, runSpacing: 6, children: [
+              for (final name in _names(key))
+                Tappable(
+                  onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => CreditScreen(id: id, name: name))),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(color: field, borderRadius: BorderRadius.circular(8)),
+                    child: Text(name, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                  ),
+                ),
+            ]),
+          ),
+      for (final (label, key) in const [('Country', 'country'), ('Awards', 'awards')])
+        if (details[key] != null) _row(label, Padding(padding: const EdgeInsets.only(top: 6), child: Text(details[key] as String, style: const TextStyle(fontSize: 13)))),
+    ];
+    if (rows.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(pagePad, 8, pagePad, 4),
+      child: Column(children: rows),
+    );
+  }
+}
+
 class _BackButton extends StatelessWidget {
   const _BackButton();
 
@@ -207,12 +265,18 @@ class _Actions extends StatelessWidget {
     final enabled = movie || (ready && first != null);
     return Padding(
       padding: const EdgeInsets.fromLTRB(pagePad, 0, pagePad, 4),
-      child: PrimaryButton(
-        label: label,
-        icon: Icons.play_arrow_rounded,
-        expand: true,
-        onTap: enabled ? () => playEpisode(context, item, movie ? 1 : first!['number'] as int) : null,
-      ),
+      child: Row(children: [
+        Expanded(
+          child: PrimaryButton(
+            label: label,
+            icon: Icons.play_arrow_rounded,
+            expand: true,
+            onTap: enabled ? () => playEpisode(context, item, movie ? 1 : first!['number'] as int) : null,
+          ),
+        ),
+        // A movie downloads from here. Episodes have their own button on each row.
+        if (movie) ...[const SizedBox(width: 10), DownloadButton(anime: item, episode: 1, size: 48, boxed: true)],
+      ]),
     );
   }
 }

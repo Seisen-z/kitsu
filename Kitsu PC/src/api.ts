@@ -2,7 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AiringItem, AnimeDetails, AnimeSummary, Candidate, ContinueItem, CoreError, Filters,
-  CinemaKind, CinemaOrder, HomeFeed, ImportReport, Progress, SkipTimes, SubTrack, CuePage, StreamHandle, WatchEntry, WatchStatus,
+  CinemaKind, CinemaOrder, HomeFeed, ImportReport, Progress, SkipTimes, SubTrack, CuePage, StreamHandle, TitlePage, WatchEntry, WatchStatus,
 } from "./types";
 
 const CATALOG_TTL_MS = 10 * 60 * 1000;
@@ -21,6 +21,7 @@ export const api = {
     rows.catch(() => catalogCache.delete(key));
     return rows;
   },
+  creditTitles: (id: number, name: string, page: number) => invoke<TitlePage>("credit_titles", { id, name, page }),
   popular: (page: number) => invoke<AnimeSummary[]>("popular", { page }),
   airingThisWeek: (page: number) => invoke<AiringItem[]>("airing_this_week", { page }),
   homeFeed: () => invoke<HomeFeed>("home_feed"),

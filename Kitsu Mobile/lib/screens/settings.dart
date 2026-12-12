@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../alerts.dart';
 import '../core.dart';
 import '../format.dart';
 import '../theme.dart';
@@ -153,7 +154,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 SettingRow(
                   title: 'New episode alerts',
                   hint: 'Tells you when an episode of a show on your Watching list comes out.',
-                  trailing: KitsuSwitch(on: values['notify_episodes'] == 'on', onChanged: (v) => _set('notify_episodes', v ? 'on' : 'off')),
+                  trailing: KitsuSwitch(
+                    on: values['notify_episodes'] == 'on',
+                    onChanged: (v) async {
+                      if (v && !await allowAlerts()) return _say('Alerts are blocked. Allow notifications for Kitsu in the phone settings.');
+                      setState(() => values['notify_episodes'] = v ? 'on' : 'off');
+                      await setAlerts(v);
+                      if (v) await testAlert();
+                    },
+                  ),
                 ),
               ]),
               const SettingsSection(title: 'About', rows: [
