@@ -7,12 +7,34 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, State};
 
 /// Switches Kitsu's updater started this program with (empty for a normal install).
 struct Launch(Vec<String>);
+
+struct Installing(Arc<AtomicBool>);
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct FlagGuard(Arc<AtomicBool>);
+
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 static INSTALLER: &[u8] = include_bytes!(env!("KITSU_INSTALLER_PATH"));
 
@@ -21,8 +43,12 @@ fn expected_bytes() -> u64 {
         .and_then(|v| v.parse().ok())
         .unwrap_or(75_000_000)
 }
-fn install_dir() -> PathBuf {
-    PathBuf::from(env::var("LOCALAPPDATA").unwrap_or_default()).join("Kitsu")
+fn install_dir() -> Result<PathBuf, String> {
+    let base = env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| "LOCALAPPDATA is not set; cannot determine install folder.".to_string())?;
+    Ok(PathBuf::from(base).join("Kitsu"))
 }
 fn staging() -> PathBuf {
     env::temp_dir().join(format!("kitsu-setup-{}", std::process::id()))
@@ -54,29 +80,25 @@ fn folder_size(dir: &Path) -> u64 {
     total
 }
 fn installed_exe() -> Option<PathBuf> {
+    let dir = install_dir().ok()?;
     ["kitsu_pc.exe", "Kitsu.exe"]
         .iter()
-        .map(|n| install_dir().join(n))
+        .map(|n| dir.join(n))
         .find(|p| p.is_file())
 }
-fn run(app: AppHandle, switches: Vec<String>) -> Result<(), String> {
-    let dir = staging();
-    let installer = dir.join("installer.exe");
+fn run(app: AppHandle) -> Result<(), String> {
+    let target_dir = install_dir()?;
+    let staging_dir = TempDir(staging());
+    let installer = staging_dir.0.join("installer.exe");
     unpack(&installer, |done, total| {
         let _ = app.emit("setup-progress", json!({"phase": "prepare", "done": done, "total": total}));
     })?;
     let expected = expected_bytes();
-    let before = folder_size(&install_dir());
+    let before = folder_size(&target_dir);
     let began = Instant::now();
-    // This window is the only interface: the real installer always runs silently. It must not reopen Kitsu
-    // itself (/R): this window does that when it is done, and both would give two Kitsu windows.
-    let mut args: Vec<String> = switches
-        .into_iter()
-        .filter(|a| !["/P", "/S", "/R"].iter().any(|s| a.eq_ignore_ascii_case(s)))
-        .collect();
-    args.push("/S".into());
+    // This window is the only interface: the real installer always runs silently with no arbitrary CLI flags.
     let mut child = Command::new(&installer)
-        .args(&args)
+        .arg("/S")
         .spawn()
         .map_err(|e| format!("Could not start the installer: {e}"))?;
     // Progress only ever moves forward, in small steps, so no part of the bar is skipped. Real growth
@@ -95,7 +117,7 @@ fn run(app: AppHandle, switches: Vec<String>) -> Result<(), String> {
             break status;
         }
         std::thread::sleep(Duration::from_millis(60));
-        let bytes = folder_size(&install_dir()).saturating_sub(before);
+        let bytes = folder_size(&target_dir).saturating_sub(before);
         let elapsed = began.elapsed().as_secs_f64();
         let timed = (expected as f64 * 0.9 * (1.0 - (-elapsed / 6.0).exp())) as u64;
         let target = bytes.max(timed).min(expected / 100 * 97);
@@ -117,7 +139,7 @@ fn run(app: AppHandle, switches: Vec<String>) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(15));
         }
     }
-    let _ = fs::remove_dir_all(&dir);
+    drop(staging_dir);
     if !status.success() {
         return Err(format!("The installer stopped with code {}.", status.code().unwrap_or(-1)));
     }
@@ -132,11 +154,17 @@ fn run(app: AppHandle, switches: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 #[tauri::command]
-async fn install(app: AppHandle, launch: State<'_, Launch>) -> Result<(), String> {
-    let switches = launch.0.clone();
-    tauri::async_runtime::spawn_blocking(move || run(app, switches))
-        .await
-        .map_err(|e| e.to_string())?
+async fn install(app: AppHandle, installing: State<'_, Installing>) -> Result<(), String> {
+    if installing.0.swap(true, Ordering::AcqRel) {
+        return Ok(());
+    }
+    let flag = installing.0.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = FlagGuard(flag);
+        run(app)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 fn is_update(launch: State<'_, Launch>) -> bool {
@@ -150,7 +178,10 @@ fn launch(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 #[tauri::command]
-fn close(app: AppHandle) {
+fn close(app: AppHandle, installing: State<'_, Installing>) {
+    if installing.0.load(Ordering::Acquire) {
+        return;
+    }
     app.exit(0);
 }
 fn main() {
@@ -159,6 +190,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     tauri::Builder::default()
         .manage(Launch(args))
+        .manage(Installing(Arc::new(AtomicBool::new(false))))
         .invoke_handler(tauri::generate_handler![install, launch, close, is_update])
         .run(tauri::generate_context!())
         .expect("Kitsu Setup could not start");

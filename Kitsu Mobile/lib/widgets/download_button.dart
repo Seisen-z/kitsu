@@ -26,31 +26,48 @@ class DownloadButton extends StatelessWidget {
       return;
     }
     messenger.hideCurrentSnackBar();
-    final magnet = await _pickMirror(context);
-    if (magnet == null) return;
+    String? magnet;
+    if (!isCinema(anime)) {
+      try {
+        final list = await findReleases(anime, episode);
+        if (list.isEmpty) {
+          messenger.showSnackBar(const SnackBar(content: Text('No stream found for this episode yet.')));
+          return;
+        }
+        magnet = list.first['magnet'] as String;
+      } catch (e) {
+        messenger.showSnackBar(SnackBar(content: Text(friendly(e))));
+        return;
+      }
+    } else {
+      magnet = await _pickMirror(context);
+      if (magnet == null) return;
+    }
     if (d != null) await downloads.remove(anime, episode);
     final problem = await downloads.start(anime, episode, magnet);
     messenger.showSnackBar(SnackBar(content: Text(problem ?? 'Downloading ${isMovie(anime) ? anime['title'] : episodeLabel(episode, cinema: isCinema(anime))}')));
   }
 
   /// Lists the mirrors with their sizes, so the viewer chooses what to download. Returns the magnet, or null.
-  Future<String?> _pickMirror(BuildContext context) => showModalBottomSheet<String>(
-        context: context,
-        backgroundColor: surface,
-        isScrollControlled: true,
-        shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
-        builder: (sheet) => SafeArea(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(sheet).height * 0.75),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Padding(padding: EdgeInsets.fromLTRB(20, 18, 20, 4), child: Text('Choose a mirror to download', style: sectionStyle)),
-                const Padding(padding: EdgeInsets.fromLTRB(20, 0, 20, 8), child: Text('Bigger files look sharper and take more space.', style: TextStyle(color: muted, fontSize: 13))),
-                Flexible(
-                  child: FutureBuilder<List<Json>>(
-                    future: findReleases(anime, episode),
+  Future<String?> _pickMirror(BuildContext context) {
+    final releasesFuture = findReleases(anime, episode);
+    return showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: surface,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
+      builder: (sheet) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(sheet).height * 0.75),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Padding(padding: EdgeInsets.fromLTRB(20, 18, 20, 4), child: Text('Choose a mirror to download', style: sectionStyle)),
+              const Padding(padding: EdgeInsets.fromLTRB(20, 0, 20, 8), child: Text('Bigger files look sharper and take more space.', style: TextStyle(color: muted, fontSize: 13))),
+              Flexible(
+                child: FutureBuilder<List<Json>>(
+                  future: releasesFuture,
                     builder: (_, s) {
                       if (s.hasError) return Padding(padding: const EdgeInsets.all(20), child: Text(friendly(s.error!), style: const TextStyle(color: muted)));
                       if (!s.hasData) return const Padding(padding: EdgeInsets.all(28), child: Center(child: SizedBox(width: 28, height: 28, child: CircularProgressIndicator(strokeWidth: 3, color: accent))));
@@ -78,12 +95,13 @@ class DownloadButton extends StatelessWidget {
                     },
                   ),
                 ),
-                const SizedBox(height: 12),
-              ],
-            ),
+              const SizedBox(height: 12),
+            ],
           ),
         ),
-      );
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(

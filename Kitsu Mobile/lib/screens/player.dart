@@ -52,7 +52,7 @@ class PlayerScreen extends StatefulWidget {
 }
 
 class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver {
-  late final Player player = Player(configuration: const PlayerConfiguration(title: 'Kitsu', bufferSize: 64 * 1024 * 1024));
+  late final Player player = Player(configuration: const PlayerConfiguration(title: 'Kitsu', bufferSize: 256 * 1024 * 1024));
   late final VideoController video = VideoController(player);
   final subs = <StreamSubscription>[];
 
@@ -71,13 +71,21 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   Json? details;
   List<Json>? mirrors;
 
+  // Auto on movies and TV: a release that fails, or is the wrong video, hands over to the next one.
+  bool autoMode = true;
+  bool _lengthChecked = false;
+
   // Playback state.
   bool playing = false;
   bool buffering = true;
   Duration duration = Duration.zero;
   final position = ValueNotifier(Duration.zero);
+  final buffered = ValueNotifier(Duration.zero);
   double speed = 1;
   bool controls = true;
+  bool locked = false; // controls and gestures are off until the lock is tapped
+  bool lockShown = false;
+  Timer? lockTimer;
   bool seeking = false;
   String? toast;
   Timer? hideTimer, toastTimer, saveTimer, readyTimer, skipTimer;
@@ -96,6 +104,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   int subDelayMs = 0;
   // Same names and defaults as the PC app's player settings.
   String subSize = 'medium'; // small, medium, large
+  bool autoSkipIntro = false, autoSkipOutro = false;
+  final _autoSkipped = <String>{};
+  String fitMode = 'contain'; // contain, cover, fill
   String subStyle = 'outline'; // outline, box
   bool autoNext = true;
   int soundDelayMs = 0;
@@ -104,6 +115,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   Map<String, dynamic> aniSkip = {};
   Map<String, dynamic> fileSkip = {};
   final skipNow = ValueNotifier<String?>(null);
+  bool _skipLoaded = false;
+  bool _aniSkipLoaded = false;
 
   bool get cinema => isCinema(widget.anime);
   int get animeId => widget.anime['id'] as int;
@@ -118,6 +131,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     WakelockPlus.enable();
     VolumeController.instance.showSystemUI = false;
+    // Read once up front so a slide starts at once, from the real level, instead of waiting on the phone.
+    VolumeController.instance.getVolume().then((v) => _volume = v, onError: (_) {});
+    ScreenBrightness.instance.application.then((v) => _brightness = v, onError: (_) {});
     _listen();
     _start();
   }
@@ -133,14 +149,24 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       player.stream.duration.listen((v) {
         if (!mounted) return;
         setState(() => duration = v);
+        _verifyLength(v);
         if (v > Duration.zero) {
-          _loadSkip();
+          if (!_skipLoaded) {
+            _skipLoaded = true;
+            _loadSkip();
+          }
           // An episode saved right at its end would finish at once, so it starts over instead.
-          if (!_checkedResume && resume > 0 && resume >= v.inSeconds - 30) player.seek(Duration.zero);
-          _checkedResume = true;
+          // Wait until reported duration is plausible so growing torrent durations don't wipe resume.
+          final expected = _expectedSeconds;
+          final minValid = expected != null ? expected * 0.8 : 600.0;
+          if (!_checkedResume && v.inSeconds >= minValid) {
+            _checkedResume = true;
+            if (resume > 0 && resume >= v.inSeconds - 30) player.seek(Duration.zero);
+          }
         }
       }),
       player.stream.position.listen(_onPosition),
+      player.stream.buffer.listen((b) => buffered.value = b),
       player.stream.width.listen((w) => (w ?? 0) > 0 && mounted ? setState(() => picture = true) : null),
       player.stream.rate.listen((v) => mounted ? setState(() => speed = v) : null),
       player.stream.tracks.listen((t) {
@@ -172,8 +198,15 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     try {
       setState(() { status = 'Finding the video'; error = null; opened = false; picture = false; });
       // Details give the episode names, the next episode and the MyAnimeList id for skip times.
-      unawaited(ask('anime_details', {'id': animeId}).then((d) => mounted ? setState(() => details = d as Json) : null, onError: (_) {}));
-      var input = widget.input ?? magnet ?? downloads.savedMagnet(widget.anime, widget.episode) ?? await savedMirror(widget.anime, widget.episode);
+      unawaited(ask('anime_details', {'id': animeId}).then((d) {
+        if (!mounted) return;
+        setState(() => details = d as Json);
+        _verifyLength(duration);
+        if (duration > Duration.zero && !_aniSkipLoaded) unawaited(_loadAniSkip());
+      }, onError: (_) {}));
+      // Movies and TV never reuse a remembered release: Auto picks again, so a bad one is not stuck.
+      var input = widget.input ?? magnet ?? downloads.savedMagnet(widget.anime, widget.episode) ?? (cinema ? null : await savedMirror(widget.anime, widget.episode));
+      if (id != attempt || !mounted) return;
       if (input == null) {
         mirrors = await findReleases(widget.anime, widget.episode);
         if (id != attempt || !mounted) return;
@@ -194,10 +227,14 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _pollReady();
       final startAt = resume > 5 ? Duration(milliseconds: (resume * 1000).round()) : null;
       debugPrint('KITSU open ${h['url']} resume=$resume');
+      try {
+        await (player.platform as NativePlayer).setProperty('demuxer-readahead-secs', '1800');
+      } catch (_) {}
       await player.open(Media(h['url'] as String, start: startAt), play: true);
       if (id != attempt || !mounted) return;
-      await saveMirror(widget.anime, widget.episode, input);
-      await _loadDelays();
+      if (!cinema) await saveMirror(widget.anime, widget.episode, input);
+      if (id != attempt || !mounted) return;
+      if (id != attempt || !mounted) return;
       unawaited(_loadPrefs());
       setState(() => opened = true);
       saveTimer?.cancel();
@@ -240,6 +277,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       subSize = const ['small', 'medium', 'large'].contains(p['subSize']) ? p['subSize'] as String : 'medium';
       subStyle = const ['outline', 'box'].contains(p['subStyle']) ? p['subStyle'] as String : 'outline';
       autoNext = p['autoNext'] != false;
+      autoSkipIntro = p['autoSkipIntro'] == true;
+      autoSkipOutro = p['autoSkipOutro'] == true;
+      fitMode = const ['contain', 'cover', 'fill'].contains(p['fit']) ? p['fit'] as String : 'contain';
     });
   }
 
@@ -251,41 +291,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     await ask('set_setting', {'key': 'player_prefs', 'value': jsonEncode(p)}).catchError((_) => null);
   }
 
-  Future<void> _loadDelays() async {
-    final s = int.tryParse(await ask('get_setting', {'key': subDelayKey}) as String? ?? '') ?? 0;
-    final a = int.tryParse(await ask('get_setting', {'key': soundDelayKey}) as String? ?? '') ?? 0;
-    subDelayMs = s;
-    soundDelayMs = a;
-    _applyDelays();
-  }
-
-  void _applyDelays() {
-    final p = player.platform;
-    if (p is NativePlayer) {
-      p.setProperty('sub-delay', (subDelayMs / 1000).toString());
-      p.setProperty('audio-delay', (soundDelayMs / 1000).toString());
-    }
-  }
-
-  Future<void> _nudge({required bool sound, required int by}) async {
-    if (sound) {
-      soundDelayMs = (soundDelayMs + by).clamp(-1000, 1000);
-      await ask('set_setting', {'key': soundDelayKey, 'value': '$soundDelayMs'});
-    } else {
-      subDelayMs = (subDelayMs + by).clamp(-60000, 60000);
-      await ask('set_setting', {'key': subDelayKey, 'value': '$subDelayMs'});
-    }
-    _applyDelays();
-    if (mounted) setState(() {});
-  }
-
   // ---- Progress, finish, next ----
 
   void _onPosition(Duration p) {
     // Only steady forward movement counts as watching. A jump from a seek does not.
     final step = (p - position.value).inMilliseconds;
     if (playing && step > 0 && step < 2000) playedMs += step;
-    position.value = p;
+    if (!seeking) position.value = p;
     // Time moving means a picture is showing, even if the size event was missed.
     if (!picture && p > Duration.zero && mounted) setState(() => picture = true);
     final secs = p.inMilliseconds / 1000;
@@ -296,6 +308,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       if (span != null && secs >= (span['start'] as num) && secs < (span['end'] as num) - 1) now = k;
     }
     if (skipNow.value != now) skipNow.value = now;
+    if (now != null && !seeking && (now == 'intro' ? autoSkipIntro : autoSkipOutro) && _autoSkipped.add(now)) _skip();
   }
 
   void _save() {
@@ -375,14 +388,21 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   // ---- Skip intro and outro ----
 
-  Future<void> _loadSkip() async {
+  Future<void> _loadAniSkip() async {
     final mal = details?['mal_id'] as int?;
     final length = duration.inSeconds;
-    if (mal != null && !cinema && length > 0) {
+    if (mal != null && !cinema && length > 0 && !_aniSkipLoaded) {
+      _aniSkipLoaded = true;
       try {
         aniSkip = (await ask('skip_times', {'mal_id': mal, 'episode': widget.episode, 'length': length.toDouble()})) as Map<String, dynamic>;
       } catch (_) {}
     }
+  }
+
+  Future<void> _loadSkip() async {
+    // Movies and TV only stream: the file is not read in the background for chapters.
+    if (cinema) return;
+    unawaited(_loadAniSkip());
     // Chapters or styled lines inside the file are exact for this video. The scan keeps reading, so ask again.
     skipTimer?.cancel();
     var tries = 0;
@@ -402,7 +422,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void _skip() {
     final k = skipNow.value;
     if (k == null) return;
-    final span = (fileSkip[k] ?? aniSkip[k]) as Map<String, dynamic>;
+    final span = (fileSkip[k] ?? aniSkip[k]) as Map<String, dynamic>?;
+    if (span == null) return;
     var to = (span['end'] as num).toDouble();
     final total = duration.inMilliseconds / 1000;
     if (k == 'outro' && to >= total - 2) to = total - 1;
@@ -436,6 +457,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   String _title(String s) => s[0].toUpperCase() + s.substring(1);
 
   Future<void> _loadOutside() async {
+    // Movies and TV list their subtitles from the streaming addon, so the file is never scanned.
     if (!cinema || streamId == null) {
       if (mounted) setState(() => outsideDone = true);
       return _autoPick();
@@ -484,13 +506,22 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       await player.setSubtitleTrack(s.track!);
     } else {
       final id = s.coreId!;
+      final sid = streamId;
+      if (sid == null) return;
       var t = loadedCues[id];
       if (t == null) {
         _say('Loading subtitles');
-        final page = (await ask('subtitle_cues', {'stream_id': streamId, 'track': id, 'from': 0})) as Json;
-        t = SubtitleTrack.data(_srt((page['cues'] as List<dynamic>).cast<Json>()), title: s.label, language: s.language);
-        loadedCues[id] = t;
+        try {
+          final page = (await ask('subtitle_cues', {'stream_id': sid, 'track': id, 'from': 0})) as Json;
+          if (!mounted || streamId != sid) return;
+          t = SubtitleTrack.data(_srt((page['cues'] as List<dynamic>).cast<Json>()), title: s.label, language: s.language);
+          loadedCues[id] = t;
+        } catch (_) {
+          _say('Could not load subtitles');
+          return;
+        }
       }
+      if (!mounted || streamId != sid) return;
       await player.setSubtitleTrack(t);
     }
     if (mounted) setState(() => subKey = s.key);
@@ -498,7 +529,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   String _srt(List<Json> cues) {
     String ts(double s) {
-      final ms = (s * 1000).round();
+      final ms = (s < 0 ? 0.0 : s * 1000).round();
       String p(int n, int w) => n.toString().padLeft(w, '0');
       return '${p(ms ~/ 3600000, 2)}:${p(ms ~/ 60000 % 60, 2)}:${p(ms ~/ 1000 % 60, 2)},${p(ms % 1000, 3)}';
     }
@@ -506,10 +537,11 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final out = StringBuffer();
     var n = 0;
     for (final c in cues) {
-      final start = (c['start'] as num).toDouble();
+      final start = (c['start'] as num).toDouble().clamp(0.0, double.infinity);
       var end = (c['end'] as num).toDouble();
       if (end <= start) end = start + 2;
-      out.writeln('${++n}\n${ts(start)} --> ${ts(end)}\n${c['text']}\n');
+      final text = (c['text'] as String).replaceAll(RegExp(r'\n{2,}'), '\n');
+      out.writeln('${++n}\n${ts(start)} --> ${ts(end)}\n$text\n');
     }
     return out.toString();
   }
@@ -528,7 +560,24 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (playing) hideTimer = Timer(_hideAfter, () => mounted && !seeking ? setState(() => controls = false) : null);
   }
 
+  void _lock(bool on) {
+    lockTimer?.cancel();
+    setState(() { locked = on; lockShown = on; controls = !on; });
+    if (on) {
+      _say('Screen locked');
+      lockTimer = Timer(const Duration(seconds: 2), () => mounted ? setState(() => lockShown = false) : null);
+    } else {
+      _armHide();
+    }
+  }
+
   void _toggleControls() {
+    if (locked) {
+      lockTimer?.cancel();
+      setState(() => lockShown = !lockShown);
+      if (lockShown) lockTimer = Timer(const Duration(seconds: 2), () => mounted ? setState(() => lockShown = false) : null);
+      return;
+    }
     setState(() => controls = !controls);
     if (controls) _armHide();
   }
@@ -545,21 +594,61 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   Future<void> _retry() async {
+    final sid = streamId;
+    if (sid != null) unawaited(ask('close_stream', {'stream_id': sid}).catchError((_) => null));
+    streamId = null;
     attempt++;
+    readyTimer?.cancel();
+    skipTimer?.cancel();
+    saveTimer?.cancel();
+    _skipLoaded = false;
+    _aniSkipLoaded = false;
+    _checkedResume = false;
+    _lengthChecked = false;
+    duration = Duration.zero;
+    fileSkip = {};
+    _autoSkipped.clear();
+    skipNow.value = null;
+    ready = null;
     await player.stop();
     unawaited(_start());
   }
 
-  Future<void> _useMirror(Json release) async {
+  /// A movie file must run about as long as the film. A file far off is another video under the same name.
+  void _verifyLength(Duration v) {
+    if (!cinema || _lengthChecked || v.inSeconds < 60) return;
+    final exp = _expectedSeconds;
+    if (exp == null) return;
+    _lengthChecked = true;
+    final actual = v.inSeconds.toDouble();
+    if ((actual - exp).abs() / exp <= (isMovie(widget.anime) ? 0.15 : 0.4)) return;
+    _say('This file runs ${(actual / 60).round()} min but the movie is ${(exp / 60).round()} min. It may be the wrong video');
+  }
+
+  Future<void> _useMirror(Json release, {bool manual = true}) async {
+    if (manual) autoMode = false;
     final sid = streamId;
     if (sid != null) unawaited(ask('close_stream', {'stream_id': sid}).catchError((_) => null));
     streamId = null;
     magnet = release['magnet'] as String;
     attempt++;
+    readyTimer?.cancel();
+    skipTimer?.cancel();
+    saveTimer?.cancel();
+    _skipLoaded = false;
+    _aniSkipLoaded = false;
+    _checkedResume = false;
+    _lengthChecked = false;
+    duration = Duration.zero;
+    fileSkip = {};
+    _autoSkipped.clear();
+    skipNow.value = null;
+    ready = null;
     outside = [];
     outsideDone = false;
     chose = false;
     loadedCues.clear();
+    await player.stop();
     unawaited(_start());
   }
 
@@ -604,16 +693,6 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         ),
       );
 
-  Widget _stepper(String label, String value, VoidCallback less, VoidCallback more) => Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-        child: Row(children: [
-          Expanded(child: Text(label, style: const TextStyle(fontSize: 15))),
-          Tappable(onTap: less, child: const Padding(padding: EdgeInsets.all(8), child: Icon(Icons.remove_rounded))),
-          SizedBox(width: 72, child: Text(value, textAlign: TextAlign.center, style: const TextStyle(fontWeight: FontWeight.w600))),
-          Tappable(onTap: more, child: const Padding(padding: EdgeInsets.all(8), child: Icon(Icons.add_rounded))),
-        ]),
-      );
-
   /// A row of options, one selected. Used for subtitle size and style.
   Widget _choice(String label, List<(String, String)> options, String selected, void Function(String) onPick) => Padding(
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
@@ -635,50 +714,121 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         ]),
       );
 
-  String _ms(int v) => v == 0 ? '0 s' : '${v > 0 ? '+' : ''}${(v / 1000).toStringAsFixed(1)} s';
-
   void _subtitleSheet() => _sheet('Subtitles', (context, set) {
         final list = allSubs;
         return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          _option('Off', subKey == 'off', () async { await _chooseSub(null); set(() {}); }),
-          for (final s in list) _option(s.label, subKey == s.key, () async { await _chooseSub(s); set(() {}); }),
+          _option('Off', subKey == 'off', () async { await _chooseSub(null); if (context.mounted) set(() {}); }),
+          for (final s in list) _option(s.label, subKey == s.key, () async { await _chooseSub(s); if (context.mounted) set(() {}); }),
           if (list.isEmpty) Padding(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12), child: Text(outsideDone ? 'This video has no subtitles.' : 'Looking for subtitles', style: const TextStyle(color: muted))),
           const Divider(color: divider, height: 24),
-          _choice('Size', const [('small', 'Small'), ('medium', 'Medium'), ('large', 'Large')], subSize, (v) async { await _setPref('subSize', v); set(() {}); }),
-          _choice('Style', const [('outline', 'Outline'), ('box', 'Box')], subStyle, (v) async { await _setPref('subStyle', v); set(() {}); }),
-          const Divider(color: divider, height: 24),
-          _stepper('Subtitle timing', _ms(subDelayMs), () async { await _nudge(sound: false, by: -250); set(() {}); }, () async { await _nudge(sound: false, by: 250); set(() {}); }),
-          const Padding(padding: EdgeInsets.symmetric(horizontal: 20), child: Text('Plus shows lines later, minus earlier.', style: TextStyle(color: muted, fontSize: 13))),
+          _choice('Size', const [('small', 'Small'), ('medium', 'Medium'), ('large', 'Large')], subSize, (v) async { await _setPref('subSize', v); if (context.mounted) set(() {}); }),
+          _choice('Style', const [('outline', 'Outline'), ('box', 'Box')], subStyle, (v) async { await _setPref('subStyle', v); if (context.mounted) set(() {}); }),
         ]);
       });
 
   void _audioSheet() => _sheet('Sound', (context, set) {
         final tracks = player.state.tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList();
         final current = player.state.track.audio.id;
+        final subRel = !cinema ? mirrors?.where((r) => ((r['subtitles'] as List<dynamic>?) ?? const []).contains('Sub')).firstOrNull : null;
+        final dubRel = !cinema ? mirrors?.where((r) => ((r['subtitles'] as List<dynamic>?) ?? const []).contains('Dub')).firstOrNull : null;
+        final curRel = !cinema ? mirrors?.where((r) => r['magnet'] == magnet).firstOrNull : null;
+        final isDub = ((curRel?['subtitles'] as List<dynamic>?) ?? const []).contains('Dub');
         return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          for (final t in tracks) _option(_trackName(t.title, t.language, t.id), t.id == current, () async { await player.setAudioTrack(t); set(() {}); }),
-          if (tracks.isEmpty) const Padding(padding: EdgeInsets.symmetric(horizontal: 20, vertical: 12), child: Text('One sound track.', style: TextStyle(color: muted))),
-          const Divider(color: divider, height: 24),
-          _stepper('Sound timing', _ms(soundDelayMs), () async { await _nudge(sound: true, by: -100); set(() {}); }, () async { await _nudge(sound: true, by: 100); set(() {}); }),
-          const Padding(padding: EdgeInsets.symmetric(horizontal: 20), child: Text('Plus plays the sound later, minus earlier. Kept for this title.', style: TextStyle(color: muted, fontSize: 13))),
+          if (subRel != null && dubRel != null) ...[
+            _choice('Language', const [('sub', 'Sub'), ('dub', 'Dub')], isDub ? 'dub' : 'sub', (v) {
+              final target = v == 'dub' ? dubRel : subRel;
+              if (target['magnet'] != magnet) {
+                Navigator.pop(context);
+                _useMirror(target);
+              }
+            }),
+            const Divider(color: divider, height: 24),
+          ],
+          for (final t in tracks) _option(_trackName(t.title, t.language, t.id), t.id == current, () async { await player.setAudioTrack(t); if (context.mounted) set(() {}); }),
+          if (tracks.isEmpty && (subRel == null || dubRel == null)) const Padding(padding: EdgeInsets.symmetric(horizontal: 20, vertical: 12), child: Text('One sound track.', style: TextStyle(color: muted))),
         ]);
       });
 
   void _speedSheet() => _sheet('Speed', (context, set) => Column(children: [
-        for (final s in _speeds) _option(s == 1 ? 'Normal' : '${s}x', speed == s, () async { await player.setRate(s); set(() {}); }),
+        for (final s in _speeds) _option(s == 1 ? 'Normal' : '${s}x', speed == s, () async { await player.setRate(s); if (context.mounted) set(() {}); }),
       ]));
 
-  Future<void> _mirrorSheet() async {
-    mirrors ??= await findReleases(widget.anime, widget.episode).catchError((_) => <Json>[]);
+  void _qualitySheet() => _sheet('Quality', (context, set) {
+        final tracks = player.state.tracks.video.where((t) => t.id != 'auto' && t.id != 'no').toList()
+          ..sort((a, b) => (b.h ?? 0).compareTo(a.h ?? 0));
+        final current = player.state.track.video.id;
+        String label(VideoTrack t) => (t.h ?? 0) > 0 ? '${t.h}p' : (t.title ?? 'Track ${t.id}');
+        return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          _option('Auto', current == 'auto', () async {
+            await player.setVideoTrack(VideoTrack.auto());
+            if (context.mounted) set(() {});
+          }),
+          for (final t in tracks)
+            _option(label(t), t.id == current, () async {
+              await player.setVideoTrack(t);
+              if (context.mounted) set(() {});
+            }),
+          if (tracks.isEmpty) const Padding(padding: EdgeInsets.symmetric(horizontal: 20, vertical: 12), child: Text('Only one quality is available.', style: TextStyle(color: muted))),
+        ]);
+      });
+
+  Future<void> _cinemaQualitySheet() async {
+    var list = mirrors;
+    if (list == null) {
+      try {
+        list = await findReleases(widget.anime, widget.episode);
+        mirrors = list;
+      } catch (_) {
+        list = const [];
+      }
+    }
     if (!mounted) return;
-    _sheet('Mirror', (context, set) => Column(children: [
-          if (mirrors!.isEmpty) const Padding(padding: EdgeInsets.all(20), child: Text('No other releases found.', style: TextStyle(color: muted))),
-          for (final (i, r) in mirrors!.indexed)
+    final all = list;
+    final current = all.where((r) => r['magnet'] == magnet).firstOrNull;
+    final qualities = <String>[];
+    for (final r in all) {
+      final q = r['quality'] as String? ?? '';
+      if (q.isNotEmpty && q != 'Auto' && !qualities.contains(q)) qualities.add(q);
+    }
+    int lines(String q) => int.tryParse(q.replaceAll(RegExp(r'\D'), '')) ?? 0;
+    qualities.sort((a, b) => lines(b).compareTo(lines(a)));
+    _sheet('Quality', (context, set) => Column(children: [
+          _option('Auto', autoMode, () {
+            Navigator.pop(context);
+            autoMode = true;
+            final first = all.firstOrNull;
+            if (first != null && first['magnet'] != magnet) unawaited(_useMirror(first, manual: false));
+          }),
+          for (final q in qualities)
+            _option(q, !autoMode && current?['quality'] == q, () {
+              Navigator.pop(context);
+              unawaited(_useMirror(all.firstWhere((r) => r['quality'] == q)));
+            }),
+        ]));
+  }
+
+  Future<void> _mirrorSheet() async {
+    var list = mirrors;
+    if (list == null) {
+      try {
+        list = await findReleases(widget.anime, widget.episode);
+        mirrors = list;
+      } catch (_) {
+        list = const [];
+      }
+    }
+    if (!mounted) return;
+    final items = list;
+    _sheet(cinema ? 'Mirror' : 'Server', (context, set) => Column(children: [
+          if (items.isEmpty) Padding(padding: const EdgeInsets.all(20), child: Text(cinema ? 'No other releases found.' : 'No other servers found.', style: const TextStyle(color: muted))),
+          for (final (i, r) in items.indexed)
             _option(
-              '${r['quality']}  ·  Mirror ${mirrors!.take(i + 1).where((m) => m['quality'] == r['quality']).length}${mirrorTags(r)}',
+              cinema
+                  ? '${r['quality']}  ·  Mirror ${items.take(i + 1).where((m) => m['quality'] == r['quality']).length}${mirrorTags(r)}'
+                  : (r['label'] as String? ?? 'Server ${i + 1}'),
               r['magnet'] == magnet,
               () { Navigator.pop(context); _useMirror(r); },
-              note: sizeLabel(r['size_bytes'] as num),
+              note: cinema ? sizeLabel(r['size_bytes'] as num) : null,
             ),
         ]));
   }
@@ -715,13 +865,18 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     final sid = streamId;
     if (sid != null) ask('close_stream', {'stream_id': sid}).catchError((_) => null);
     player.dispose();
-    WakelockPlus.disable();
     hudTimer?.cancel();
-    VolumeController.instance.showSystemUI = true;
-    ScreenBrightness.instance.resetApplicationScreenBrightness();
-    SystemChrome.setPreferredOrientations([]);
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    // When replacing this player with another episode (_goTo), the new route's initState() already configured
+    // landscape, immersive mode, wakelock and system UI — don't undo them here.
+    if (!leaving) {
+      WakelockPlus.disable();
+      VolumeController.instance.showSystemUI = true;
+      ScreenBrightness.instance.resetApplicationScreenBrightness();
+      SystemChrome.setPreferredOrientations([]);
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
     position.dispose();
+    buffered.dispose();
     skipNow.dispose();
     // The save above is sent first; refresh lists shortly after it lands.
     Future.delayed(const Duration(milliseconds: 700), () => watchedChanged.value++);
@@ -757,14 +912,15 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
             Video(
               controller: video,
               controls: NoVideoControls,
-              fit: BoxFit.contain,
+              fit: fitMode == 'cover' ? BoxFit.cover : fitMode == 'fill' ? BoxFit.fill : BoxFit.contain,
               subtitleViewConfiguration: _subtitleLook(),
             ),
           if (opened) _gestures(),
           // With the controls hidden, a stall shows a spinner. With them shown, the spinner takes the play button's place.
           if (opened && buffering && playing && !controls && error == null) const IgnorePointer(child: Center(child: SizedBox(width: 36, height: 36, child: CircularProgressIndicator(strokeWidth: 3, color: accent)))),
           if (opened) _controls(),
-          if (opened) _skipButton(),
+          if (opened && !locked) _skipButton(),
+          if (opened && locked) _unlockButton(),
           if (hud != null && level != null) _hud(),
           if (toast != null) Positioned(left: 0, right: 0, bottom: 96, child: Center(child: _toast(toast!))),
           if (loading) _loading(),
@@ -860,24 +1016,29 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   double? level; // 0 to 1
   Timer? hudTimer;
 
-  Future<void> _dragStart(bool left) async {
+  double _volume = 0.5, _brightness = 0.5;
+  double _lastSet = -1;
+
+  void _dragStart(bool left) {
     hudTimer?.cancel();
-    level = null;
-    final kind = left ? 'brightness' : 'volume';
-    try {
-      final now = left ? await ScreenBrightness.instance.application : await VolumeController.instance.getVolume();
-      if (mounted) setState(() { hud = kind; level = now.clamp(0.0, 1.0); });
-    } catch (_) {}
+    _lastSet = -1;
+    setState(() { hud = left ? 'brightness' : 'volume'; level = left ? _brightness : _volume; });
   }
 
   void _dragUpdate(double dy, double height) {
     if (level == null || hud == null) return;
-    final next = (level! - dy / (height * 0.7)).clamp(0.0, 1.0);
+    // A full slide over the middle of the screen covers the whole range.
+    final next = (level! - dy / (height * 0.6)).clamp(0.0, 1.0);
     setState(() => level = next);
+    // The phone only needs a new value when it changed by a visible step.
+    if ((next - _lastSet).abs() < 0.01 && next != 0 && next != 1) return;
+    _lastSet = next;
     if (hud == 'brightness') {
-      ScreenBrightness.instance.setApplicationScreenBrightness(next);
+      _brightness = next;
+      ScreenBrightness.instance.setApplicationScreenBrightness(next).catchError((_) {});
     } else {
-      VolumeController.instance.setVolume(next);
+      _volume = next;
+      VolumeController.instance.setVolume(next).catchError((_) {});
     }
   }
 
@@ -894,9 +1055,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           onTap: _toggleControls,
           // The first tap of a double tap only notes where it landed. Seeking waits for the second tap.
           onDoubleTapDown: (d) => _doubleAt = d.localPosition.dx,
-          onDoubleTap: () => _jump(_doubleAt < box.maxWidth / 2 ? -10 : 10),
-          onVerticalDragStart: (d) => _dragStart(d.localPosition.dx < box.maxWidth / 2),
-          onVerticalDragUpdate: (d) => _dragUpdate(d.delta.dy, box.maxHeight),
+          onDoubleTap: () => locked ? null : _jump(_doubleAt < box.maxWidth / 2 ? -10 : 10),
+          onVerticalDragStart: (d) => locked ? null : _dragStart(d.localPosition.dx < box.maxWidth / 2),
+          onVerticalDragUpdate: (d) => locked ? null : _dragUpdate(d.delta.dy, box.maxHeight),
           onVerticalDragEnd: (_) => _dragEnd(),
           onVerticalDragCancel: _dragEnd,
         ),
@@ -940,10 +1101,41 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     );
   }
 
+  Widget _unlockButton() => Positioned(
+        top: 0,
+        right: 0,
+        child: SafeArea(
+          child: IgnorePointer(
+            ignoring: !lockShown,
+            child: AnimatedOpacity(
+              opacity: lockShown ? 1 : 0,
+              duration: snap,
+              child: Padding(padding: const EdgeInsets.all(16), child: _iconButton(Icons.lock_rounded, () => _lock(false), size: 26)),
+            ),
+          ),
+        ),
+      );
+
+  /// An icon with its name under it, as in the bottom row of the controls.
+  Widget _labelButton(IconData icon, String label, VoidCallback? onTap) => Tappable(
+        onTap: onTap,
+        child: Opacity(
+          opacity: onTap == null ? 0.4 : 1,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(icon, size: 22, color: Colors.white),
+              const SizedBox(width: 8),
+              Text(label, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+            ]),
+          ),
+        ),
+      );
+
   Widget _controls() => IgnorePointer(
-        ignoring: !controls,
+        ignoring: !controls || locked,
         child: AnimatedOpacity(
-          opacity: controls ? 1 : 0,
+          opacity: controls && !locked ? 1 : 0,
           duration: snap,
           curve: Curves.easeOut,
           child: Stack(fit: StackFit.expand, children: [
@@ -955,41 +1147,40 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                   Row(children: [
                     _iconButton(Icons.arrow_back_rounded, _leave),
                     const SizedBox(width: 4),
-                    Expanded(child: Text(heading, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600))),
+                    Expanded(child: Text(heading, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700))),
+                    _iconButton(Icons.lock_open_rounded, () => _lock(true)),
                   ]),
                   const Spacer(),
                   Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-                    _iconButton(Icons.skip_previous_rounded, previousEpisode == null ? null : () => _goTo(previousEpisode!), size: 34),
-                    const SizedBox(width: 20),
-                    _iconButton(Icons.replay_10_rounded, () => _jump(-10), size: 36),
-                    const SizedBox(width: 20),
+                    _iconButton(Icons.replay_10_rounded, () => _jump(-10), size: 48),
+                    const SizedBox(width: 72),
                     Tappable(
                       onTap: player.playOrPause,
-                      child: Container(
-                        width: 64,
-                        height: 64,
-                        decoration: BoxDecoration(color: accent, borderRadius: BorderRadius.circular(16)),
+                      child: SizedBox(
+                        width: 72,
+                        height: 72,
                         child: buffering && playing
-                            ? const Center(child: SizedBox(width: 30, height: 30, child: CircularProgressIndicator(strokeWidth: 3, color: Colors.white)))
-                            : Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 40, color: Colors.white),
+                            ? const Center(child: SizedBox(width: 40, height: 40, child: CircularProgressIndicator(strokeWidth: 3, color: Colors.white)))
+                            : Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 72, color: Colors.white),
                       ),
                     ),
-                    const SizedBox(width: 20),
-                    _iconButton(Icons.forward_10_rounded, () => _jump(10), size: 36),
-                    const SizedBox(width: 20),
-                    _iconButton(Icons.skip_next_rounded, nextEpisode == null ? null : () => _goTo(nextEpisode!), size: 34),
+                    const SizedBox(width: 72),
+                    _iconButton(Icons.forward_10_rounded, () => _jump(10), size: 48),
                   ]),
                   const Spacer(),
                   _seekBar(),
-                  Row(children: [
-                    _iconButton(Icons.subtitles_outlined, _subtitleSheet, size: 24),
-                    _iconButton(Icons.graphic_eq_rounded, _audioSheet, size: 24),
-                    _iconButton(Icons.speed_rounded, _speedSheet, size: 24),
-                    _iconButton(Icons.swap_horiz_rounded, _mirrorSheet, size: 24),
-                    if (!isMovie(widget.anime)) _iconButton(Icons.format_list_bulleted_rounded, _episodesSheet, size: 24),
-                    const Spacer(),
-                    if (speed != 1) Text('${speed}x', style: const TextStyle(fontWeight: FontWeight.w600)),
-                  ]),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                      _labelButton(Icons.speed_rounded, 'Speed (${speed == speed.roundToDouble() ? speed.toInt() : speed}x)', _speedSheet),
+                      _labelButton(Icons.high_quality_rounded, 'Quality', cinema ? _cinemaQualitySheet : _qualitySheet),
+                      if (!isMovie(widget.anime)) _labelButton(Icons.video_library_outlined, 'Episodes', _episodesSheet),
+                      _labelButton(Icons.graphic_eq_rounded, 'Audio', _audioSheet),
+                      _labelButton(Icons.subtitles_outlined, 'Subtitles', _subtitleSheet),
+                      if (cinema) _labelButton(Icons.swap_horiz_rounded, 'Source', _mirrorSheet),
+                      if (nextEpisode != null) _labelButton(Icons.skip_next_rounded, 'Next Ep.', () => _goTo(nextEpisode!)),
+                    ]),
+                  ),
                 ]),
               ),
             ),
@@ -999,34 +1190,39 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   Widget _seekBar() => ValueListenableBuilder<Duration>(
         valueListenable: position,
-        builder: (context, pos, _) {
-          final total = duration.inMilliseconds.toDouble();
-          final value = total <= 0 ? 0.0 : pos.inMilliseconds.clamp(0, total.toInt()).toDouble();
-          return Row(children: [
-            SizedBox(width: 52, child: Text(_clock(pos), style: const TextStyle(fontSize: 13, color: muted))),
-            Expanded(
-              child: SliderTheme(
-                data: SliderTheme.of(context).copyWith(
-                  trackHeight: 4,
-                  activeTrackColor: accent,
-                  inactiveTrackColor: const Color(0x44FFFFFF),
-                  thumbColor: accent,
-                  overlayShape: SliderComponentShape.noOverlay,
-                  thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
-                ),
-                child: Slider(
-                  min: 0,
-                  max: total <= 0 ? 1 : total,
-                  value: value,
-                  onChangeStart: (_) { seeking = true; hideTimer?.cancel(); },
-                  onChanged: (v) => position.value = Duration(milliseconds: v.round()),
-                  onChangeEnd: (v) { seeking = false; player.seek(Duration(milliseconds: v.round())); _armHide(); },
+        builder: (context, pos, _) => ValueListenableBuilder<Duration>(
+          valueListenable: buffered,
+          builder: (context, buf, _) {
+            final total = duration.inMilliseconds.toDouble();
+            final value = total <= 0 ? 0.0 : pos.inMilliseconds.clamp(0, total.toInt()).toDouble();
+            final secValue = total <= 0 ? 0.0 : buf.inMilliseconds.clamp(0, total.toInt()).toDouble();
+            return Row(children: [
+              Expanded(
+                child: SliderTheme(
+                  data: SliderTheme.of(context).copyWith(
+                    trackHeight: 3,
+                    activeTrackColor: accent,
+                    secondaryActiveTrackColor: const Color(0x99FFFFFF),
+                    inactiveTrackColor: const Color(0x33FFFFFF),
+                    thumbColor: accent,
+                    overlayShape: SliderComponentShape.noOverlay,
+                    thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                  ),
+                  child: Slider(
+                    min: 0,
+                    max: total <= 0 ? 1 : total,
+                    value: value,
+                    secondaryTrackValue: secValue,
+                    onChangeStart: (_) { seeking = true; hideTimer?.cancel(); },
+                    onChanged: (v) => position.value = Duration(milliseconds: v.round()),
+                    onChangeEnd: (v) { seeking = false; player.seek(Duration(milliseconds: v.round())); _armHide(); },
+                  ),
                 ),
               ),
-            ),
-            SizedBox(width: 52, child: Text(_clock(duration), textAlign: TextAlign.right, style: const TextStyle(fontSize: 13, color: muted))),
-          ]);
-        },
+              SizedBox(width: 64, child: Text(_clock(duration - pos < Duration.zero ? Duration.zero : duration - pos), textAlign: TextAlign.right, style: const TextStyle(fontSize: 13, color: Colors.white))),
+            ]);
+          },
+        ),
       );
 
   Widget _skipButton() => ValueListenableBuilder<String?>(

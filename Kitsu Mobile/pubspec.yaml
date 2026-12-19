@@ -47,6 +47,9 @@ dependencies:
   flutter_local_notifications: ^23.0.4
   volume_controller: ^3.7.1
   screen_brightness: ^2.1.12
+  url_launcher: ^6.3.3
+  package_info_plus: ^10.2.2
+  media_kit_libs_ios_video: ^1.1.4
 
 dev_dependencies:
   flutter_test:
@@ -64,6 +67,9 @@ dev_dependencies:
 
 # The following section is specific to Flutter packages.
 flutter:
+  assets:
+    - assets/mascot/
+    - assets/legal.json
 
   # The following line ensures that the Material Icons font is
   # included with your application, so that you can use the icons in

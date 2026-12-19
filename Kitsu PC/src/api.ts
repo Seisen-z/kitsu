@@ -41,6 +41,7 @@ export const api = {
   setPresence: (title: string, episode: string, image: string | null, startedAt: number | null) => invoke<void>("set_presence", { title, episode, image, startedAt }),
   clearPresence: () => invoke<void>("clear_presence"),
   audioStart: (streamId: string, at: number) => invoke<number>("audio_start", { streamId, at }),
+  audioTracks: (streamId: string) => invoke<{ index: number; language: string; label: string }[]>("audio_tracks", { streamId }),
   subtitleCues: (streamId: string, track: number, from: number) => invoke<CuePage>("subtitle_cues", { streamId, track, from }),
   continueList: (limit: number, scope: "anime" | "movies" | "shows") => invoke<ContinueItem[]>("continue_list", { limit, scope }),
   startWatching: (anime: AnimeSummary) => invoke<void>("start_watching", { anime }),
@@ -65,6 +66,21 @@ export const api = {
 
 /** Tauri sends a CoreError object. Anything else is wrapped so screens always get one shape. */
 export function toCoreError(e: unknown): CoreError {
-  if (e && typeof e === "object" && "message" in e && "kind" in e) return e as CoreError;
-  return { kind: "Network", message: typeof e === "string" ? e : e instanceof Error ? e.message : "Something went wrong" };
+  if (e && typeof e === "object" && "message" in e && "kind" in e) {
+    const c = e as CoreError;
+    return { kind: c.kind, message: plainMessage(c.kind, c.message) };
+  }
+  return { kind: "Network", message: plainMessage("Network", typeof e === "string" ? e : e instanceof Error ? e.message : "") };
+}
+
+// Words that only make sense to a developer: request failures, addresses, status codes, parser complaints.
+const TECHNICAL = /error sending|https?:|url|os error|tcp|dns|tls|certificate|timed out|timeout|connect|status \d|reqwest|hyper|json|expected |unexpected|panick|exception|\bat \w+::|\{|\}|unreadable|sent something/i;
+
+/** What the person sees: a short sentence about what happened and what to do, never the cause inside the program. */
+function plainMessage(kind: string, message: string): string {
+  if (kind === "RateLimited") return "Too many requests right now. Wait a moment and try again.";
+  if (!message || TECHNICAL.test(message) || /^Could not reach/i.test(message)) {
+    return kind === "Network" ? "Can't connect right now. Check your internet and try again." : "Something went wrong. Please try again.";
+  }
+  return message;
 }

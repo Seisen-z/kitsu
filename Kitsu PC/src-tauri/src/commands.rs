@@ -3,7 +3,7 @@
 use crate::AppState;
 use kitsu_core::anilist::random_seed;
 use kitsu_core::model::*;
-use kitsu_core::{is_cinema, releases as core_releases, Candidate, CinemaKind, CinemaOrder, CoreError, TorrentioProvider, ImportReport, SearchFilters, SeisenProvider, StreamHandle};
+use kitsu_core::{is_cinema, releases as core_releases, Candidate, CinemaKind, CinemaOrder, CoreError, HlsProvider, ImportReport, SearchFilters, StreamHandle};
 use std::path::Path;
 use tauri::State;
 
@@ -121,6 +121,11 @@ pub async fn audio_start(state: State<'_, AppState>, stream_id: String, at: f64)
 }
 
 #[tauri::command]
+pub async fn audio_tracks(state: State<'_, AppState>, stream_id: String) -> Res<Vec<kitsu_core::server::transcode::AudioTrack>> {
+    Ok(state.playback.audio_tracks(&stream_id).await)
+}
+
+#[tauri::command]
 pub async fn file_skip_times(state: State<'_, AppState>, stream_id: String) -> Res<kitsu_core::SkipTimes> {
     Ok(state.playback.file_skip(&stream_id).await)
 }
@@ -168,9 +173,9 @@ pub fn episode_progress(state: State<'_, AppState>, id: u32) -> Res<Vec<Progress
 #[tauri::command]
 pub async fn releases(anime: AnimeSummary, episode: u32) -> Res<Vec<Candidate>> {
     if is_cinema(anime.id) {
-        return core_releases(&TorrentioProvider::new(), &anime, episode).await;
+        return kitsu_core::consumet::default_cinema_releases(&anime, episode).await;
     }
-    core_releases(&SeisenProvider::new(), &anime, episode).await
+    core_releases(&HlsProvider::new(), &anime, episode).await
 }
 
 #[tauri::command]
@@ -241,11 +246,21 @@ pub fn import_history(state: State<'_, AppState>, path: String) -> Res<ImportRep
 
 /// Shows what is playing on Discord. Does nothing when Discord is not running.
 #[tauri::command]
-pub fn set_presence(state: State<'_, AppState>, title: String, episode: String, image: Option<String>, started_at: Option<i64>) {
-    state.presence.show(&title, &episode, image.as_deref(), started_at);
+pub async fn set_presence(state: State<'_, AppState>, title: String, episode: String, image: Option<String>, started_at: Option<i64>) -> Res<()> {
+    let presence = state.presence.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        presence.show(&title, &episode, image.as_deref(), started_at);
+    })
+    .await;
+    Ok(())
 }
 
 #[tauri::command]
-pub fn clear_presence(state: State<'_, AppState>) {
-    state.presence.clear();
+pub async fn clear_presence(state: State<'_, AppState>) -> Res<()> {
+    let presence = state.presence.clone();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        presence.clear();
+    })
+    .await;
+    Ok(())
 }

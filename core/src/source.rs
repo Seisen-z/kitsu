@@ -43,8 +43,9 @@ pub async fn releases<P: SourceProvider>(provider: &P, anime: &AnimeSummary, epi
     });
     // Only the best seeded few of each quality are worth showing.
     let mut shown: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    // Anime keeps every release found. Movies and shows keep the best seeded few.
-    let cap = if provider.name() == "Seisen" { usize::MAX } else { MIRRORS_PER_QUALITY };
+    // Anime and HTTP/HLS providers keep every release found. Torrentio keeps the best seeded few.
+    let is_direct_provider = matches!(provider.name(), "Seisen" | "Hls" | "StremioHttp" | "Consumet");
+    let cap = if is_direct_provider { usize::MAX } else { MIRRORS_PER_QUALITY };
     list.retain(|c| {
         let n = shown.entry(format!("{}|{}", c.quality, c.codec)).or_insert(0);
         *n += 1;
@@ -54,7 +55,7 @@ pub async fn releases<P: SourceProvider>(provider: &P, anime: &AnimeSummary, epi
     let size = |c: &Candidate| if c.size_bytes == 0 { u64::MAX } else { c.size_bytes };
     // Raws, packs and nearly dead ones go last, so the first pick is always a normal release.
     // A movie or show release that does not name its codec is also a second choice.
-    let unnamed_counts = provider.name() != "Seisen";
+    let unnamed_counts = !is_direct_provider;
     let weak = |c: &Candidate| c.seeders < 3 || c.subtitles.iter().any(|t| t == "Raw" || t == "Batch") || (unnamed_counts && c.codec.is_empty());
     list.sort_by(|a, b| weak(a).cmp(&weak(b)).then(quality_rank(&b.quality).cmp(&quality_rank(&a.quality))).then(size(a).cmp(&size(b))).then(b.seeders.cmp(&a.seeders)));
     Ok(list)

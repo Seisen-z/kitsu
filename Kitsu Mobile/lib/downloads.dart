@@ -9,6 +9,7 @@ import 'format.dart';
 class DownloadsState extends ChangeNotifier {
   List<Json> items = const [];
   Timer? _timer;
+  bool _refreshing = false;
 
   static String key(Json anime, int episode) => '${anime['id']}:$episode';
 
@@ -22,10 +23,15 @@ class DownloadsState extends ChangeNotifier {
 
   /// Reads the list from the core. This also resumes unfinished downloads after the app was closed.
   Future<void> refresh() async {
+    if (_refreshing) return;
+    _refreshing = true;
     try {
       items = ((await ask('download_list')) as List<dynamic>).cast<Json>();
       notifyListeners();
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      _refreshing = false;
+    }
     final running = items.any((d) => d['state'] != 'done' && d['state'] != 'failed');
     if (running && _timer == null) {
       _timer = Timer.periodic(const Duration(seconds: 2), (_) => refresh());
@@ -47,7 +53,9 @@ class DownloadsState extends ChangeNotifier {
   }
 
   Future<void> remove(Json anime, int episode) async {
-    await ask('download_remove', {'anime_id': anime['id'], 'episode': episode});
+    try {
+      await ask('download_remove', {'anime_id': anime['id'], 'episode': episode});
+    } catch (_) {}
     await refresh();
   }
 

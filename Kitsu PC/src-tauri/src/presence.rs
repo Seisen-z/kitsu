@@ -13,31 +13,56 @@ pub struct Presence {
     client: Mutex<Option<DiscordIpcClient>>,
 }
 
+/// Clamps/pads a string to Discord's 2..=128 byte requirement on valid UTF-8 boundaries.
+fn fit_discord(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() < 2 {
+        return format!("{trimmed: <2}");
+    }
+    if trimmed.len() <= 128 {
+        return trimmed.to_string();
+    }
+    let mut end = 125;
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &trimmed[..end])
+}
+
 impl Presence {
     /// Shows `details` (the title) and `state` (the episode), with the clock started at `started_at` (unix seconds).
     pub fn show(&self, details: &str, state: &str, image: Option<&str>, started_at: Option<i64>) {
         let mut slot = self.client.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_none() {
-            let mut client = DiscordIpcClient::new(APP_ID);
-            if client.connect().is_err() {
-                return;
+        let details = fit_discord(details);
+        let state = fit_discord(state);
+        let build_activity = || {
+            let mut assets = Assets::new().small_image("kitsu").small_text("Kitsu");
+            assets = match image {
+                Some(url) => assets.large_image(url).large_text(&details),
+                None => assets.large_image("kitsu").large_text("Kitsu"),
+            };
+            let mut activity = Activity::new().details(&details).state(&state).assets(assets);
+            if let Some(t) = started_at {
+                activity = activity.timestamps(Timestamps::new().start(t));
             }
-            *slot = Some(client);
-        }
-        let Some(client) = slot.as_mut() else { return };
-
-        let mut assets = Assets::new().small_image("kitsu").small_text("Kitsu");
-        assets = match image {
-            Some(url) => assets.large_image(url).large_text(details),
-            None => assets.large_image("kitsu").large_text("Kitsu"),
+            activity
         };
-        let mut activity = Activity::new().details(details).state(state).assets(assets);
-        if let Some(t) = started_at {
-            activity = activity.timestamps(Timestamps::new().start(t));
-        }
-        // A closed Discord makes the send fail. Forget the connection so the next call reconnects.
-        if client.set_activity(activity).is_err() {
-            *slot = None;
+
+        for _ in 0..2 {
+            if slot.is_none() {
+                let mut client = DiscordIpcClient::new(APP_ID);
+                if client.connect().is_err() {
+                    return;
+                }
+                *slot = Some(client);
+            }
+            if let Some(client) = slot.as_mut() {
+                if client.set_activity(build_activity()).is_ok() {
+                    return;
+                }
+                // A restarted Discord makes the send fail once; reconnect and retry once.
+                *slot = None;
+            }
         }
     }
 

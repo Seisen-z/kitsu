@@ -48,6 +48,7 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   void _submit(String v) {
+    debounce?.cancel();
     final q = v.trim();
     setState(() {
       query = q;

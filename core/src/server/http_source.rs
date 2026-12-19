@@ -16,10 +16,31 @@ pub struct HttpSource {
     content_type: String,
 }
 
+pub enum HttpOpen {
+    Direct(HttpSource),
+    Hls(String),
+}
+
 impl HttpSource {
     /// Asks the server for the first byte to learn the size and to check it supports seeking.
     pub async fn new(url: &str) -> Result<Self> {
-        let client = reqwest::Client::new();
+        match Self::open_or_hls(url).await? {
+            HttpOpen::Direct(src) => Ok(src),
+            HttpOpen::Hls(_) => Err(CoreError::new(ErrorKind::Invalid, "This link is an HLS playlist")),
+        }
+    }
+
+    /// Probes an HTTP(S) link, following redirects so subsequent range reads hit the final CDN URL
+    /// directly (avoiding rate limits on addon redirectors). Also detects `.m3u8` HLS redirects.
+    pub async fn open_or_hls(url: &str) -> Result<HttpOpen> {
+        let resolved = crate::hubcloud::resolve(url).await?;
+        let url = resolved.as_str();
+        let client = reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|e| CoreError::new(ErrorKind::Network, format!("Could not start HTTP client: {e}")))?;
         let res = client
             .get(url)
             .header(RANGE, "bytes=0-0")
@@ -27,8 +48,18 @@ impl HttpSource {
             .await
             .map_err(|e| CoreError::new(ErrorKind::Network, format!("Could not reach the link: {e}")))?;
 
+        let final_url = res.url().to_string();
+        let sent = res.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let looks_hls = sent.to_ascii_lowercase().contains("mpegurl")
+            || final_url.to_ascii_lowercase().contains(".m3u8");
+
         match res.status() {
-            StatusCode::PARTIAL_CONTENT => {}
+            StatusCode::PARTIAL_CONTENT => {
+                if looks_hls {
+                    return Ok(HttpOpen::Hls(final_url));
+                }
+            }
+            StatusCode::OK if looks_hls => return Ok(HttpOpen::Hls(final_url)),
             StatusCode::NOT_FOUND => return Err(CoreError::new(ErrorKind::NotFound, "The link was not found")),
             StatusCode::OK => return Err(CoreError::new(ErrorKind::Invalid, "This link does not support seeking")),
             s => return Err(CoreError::new(ErrorKind::Network, format!("The link answered with status {}", s.as_u16()))),
@@ -40,13 +71,12 @@ impl HttpSource {
             .and_then(total_from_content_range)
             .ok_or_else(|| CoreError::new(ErrorKind::Invalid, "This link does not report its size"))?;
 
-        let sent = res.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
         let content_type = if sent.starts_with("video/") {
-            sent.to_string()
+            sent
         } else {
-            content_type_for(Path::new(url.split(['?', '#']).next().unwrap_or(url))).to_string()
+            content_type_for(Path::new(final_url.split(['?', '#']).next().unwrap_or(&final_url))).to_string()
         };
-        Ok(Self { client, url: url.to_string(), len, content_type })
+        Ok(HttpOpen::Direct(Self { client, url: final_url, len, content_type }))
     }
 }
 

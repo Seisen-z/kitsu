@@ -1,11 +1,11 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 const BUTTON = "flex h-full w-12 items-center justify-center text-text-muted transition duration-fast ease-snap hover:bg-selected hover:text-text active:scale-[0.97]";
 
 /** The window header. The native one is turned off, so this draws the drag area and the buttons. */
 export function Titlebar() {
-  const win = getCurrentWindow();
+  const win = useMemo(() => getCurrentWindow(), []);
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {

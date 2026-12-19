@@ -34,6 +34,7 @@ export async function checkForUpdate(): Promise<void> {
   try {
     const update = await check();
     if (!update) return set({ phase: "current" });
+    void pending?.close().catch(() => {});
     pending = update;
     set({ phase: "available", version: update.version });
   } catch (e) {

@@ -6,9 +6,10 @@ mod presence;
 use kitsu_core::anilist::{unix_now, HttpTransport};
 use kitsu_core::{AniList, CachedTransport, Cinema, Db, Playback, SharedDb};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 
 /// AniList replies stay fresh for an hour.
 const CACHE_TTL_S: i64 = 3600;
@@ -18,7 +19,7 @@ pub struct AppState {
     pub anilist: AniList<CachedTransport<HttpTransport>>,
     pub playback: Playback,
     pub cinema: Cinema,
-    pub presence: presence::Presence,
+    pub presence: Arc<presence::Presence>,
     /// Closing the window hides it to the tray instead of quitting. Mirrors the "close_to_tray" setting.
     pub close_to_tray: AtomicBool,
 }
@@ -57,7 +58,7 @@ pub fn run() {
             let setting = |key: &str| db.lock().ok().and_then(|d| d.setting(key).ok().flatten());
             let close_to_tray = setting("close_to_tray").as_deref() == Some("on");
             let start_minimized = setting("start_minimized").as_deref() == Some("on");
-            app.manage(AppState { db, anilist, playback, cinema: Cinema::new(), presence: Default::default(), close_to_tray: AtomicBool::new(close_to_tray) });
+            app.manage(AppState { db, anilist, playback, cinema: Cinema::new(), presence: Arc::default(), close_to_tray: AtomicBool::new(close_to_tray) });
 
             // The tray icon is how a hidden window comes back.
             let open = MenuItem::with_id(app, "open", "Open Kitsu", true, None::<&str>)?;
@@ -69,7 +70,10 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => show_main(app),
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        app.state::<AppState>().presence.clear();
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -94,6 +98,7 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.state::<AppState>().close_to_tray.load(Ordering::Relaxed) {
                     api.prevent_close();
+                    let _ = window.emit("kitsu://hide-to-tray", ());
                     let _ = window.hide();
                 }
             }
@@ -117,6 +122,7 @@ pub fn run() {
             commands::subtitle_cues,
             commands::audio_fallback,
             commands::audio_start,
+            commands::audio_tracks,
             commands::continue_list,
             commands::start_watching,
             commands::watchlist,

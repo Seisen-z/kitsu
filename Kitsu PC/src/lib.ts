@@ -110,3 +110,25 @@ export function episodeName(anime: Pick<AnimeSummary, "id" | "format">, n: numbe
 export function episodeShort(anime: Pick<AnimeSummary, "id" | "format">, n: number): string {
   return isCinema(anime) ? episodeName(anime, n) : `Ep ${n}`;
 }
+
+
+const QUALITY_ORDER = ["1080p", "720p", "2160p", "480p", "360p"];
+
+/**
+ * The order "Auto" tries movie and TV releases in: 1080p first, then 720p, then 4K. Inside a quality, files the
+ * built-in player can decode (MP4, H.264, plain stereo/5.1 sound) come before HEVC, remux, HDR, Dolby Vision and DTS.
+ */
+export function autoOrder(list: Candidate[]): Candidate[] {
+  const hard = /hevc|x265|h\.?265|remux|\bdv\b|dolby vision|hdr|10.?bit|dts/i;
+  const score = (c: Candidate) => {
+    const q = QUALITY_ORDER.indexOf(c.quality);
+    return (q === -1 ? QUALITY_ORDER.length : q) * 10 + (hard.test(c.label) ? 5 : 0) + (/mp4/i.test(c.label) ? -2 : 0);
+  };
+  return list.map((c, i) => ({ c, i })).sort((a, b) => score(a.c) - score(b.c) || a.i - b.i).map((x) => x.c);
+}
+
+/** Movies and TV the viewer left on Auto, and the releases Auto has already tried and failed. */
+export const autoState = { key: "", failed: new Set<string>(), manual: false };
+
+/** True while a movie or episode is on Auto: it has not been picked by hand. */
+export const isAuto = (anime: { id: number }, episode: number): boolean => autoState.key === `${anime.id}:${episode}` && !autoState.manual;

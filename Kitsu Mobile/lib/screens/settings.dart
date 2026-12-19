@@ -1,9 +1,13 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../alerts.dart';
 import '../core.dart';
-import '../format.dart';
 import '../theme.dart';
+import '../updates.dart';
+import 'info.dart';
 import '../widgets/settings_parts.dart';
 import '../widgets/state.dart';
 
@@ -31,19 +35,87 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   late Future<List<dynamic>> loaded = _load();
   final values = <String, String?>{};
-  num? used;
+  Map<String, dynamic> prefs = {};
+  String version = '';
+  UpdateInfo? update;
+  String updateNote = 'Not checked yet';
+  bool checking = false;
+
+  @override
+  void initState() {
+    super.initState();
+    installedVersion().then((v) { if (mounted) setState(() => version = v); }, onError: (_) {});
+    _checkUpdate(silent: true);
+  }
 
   Future<List<dynamic>> _load() async {
     final r = await Future.wait([
-      for (final k in ['auto_clear', 'subtitle_language', 'notify_episodes']) ask('get_setting', {'key': k}),
-      ask('storage_bytes'),
+      for (final k in ['subtitle_language', 'notify_episodes', 'player_prefs']) ask('get_setting', {'key': k}),
     ]);
     values
-      ..['auto_clear'] = r[0] as String?
-      ..['subtitle_language'] = r[1] as String?
-      ..['notify_episodes'] = r[2] as String?;
-    used = r[3] as num;
+      ..['subtitle_language'] = r[0] as String?
+      ..['notify_episodes'] = r[1] as String?;
+    try {
+      prefs = r[2] == null ? {} : jsonDecode(r[2] as String) as Map<String, dynamic>;
+    } catch (_) {
+      prefs = {};
+    }
     return r;
+  }
+
+  /// Saved in the same `player_prefs` setting the player and the PC app use.
+  Future<void> _setPref(String key, Object value) async {
+    final before = prefs[key];
+    setState(() => prefs[key] = value);
+    try {
+      await ask('set_setting', {'key': 'player_prefs', 'value': jsonEncode(prefs)});
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => prefs[key] = before);
+      _say(friendly(e));
+    }
+  }
+
+  Future<void> _pickPref(String key, String title, Map<String, String> options, String fallback) async {
+    final current = (prefs[key] as String?) ?? fallback;
+    final chosen = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: surface,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
+      builder: (_) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Padding(padding: const EdgeInsets.fromLTRB(20, 16, 20, 8), child: Align(alignment: Alignment.centerLeft, child: Text(title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)))),
+          for (final e in options.entries)
+            ListTile(
+              title: Text(e.value, style: TextStyle(fontWeight: FontWeight.w600, color: e.key == current ? accent : Colors.white)),
+              trailing: e.key == current ? const Icon(Icons.check_rounded, color: accent) : null,
+              onTap: () => Navigator.pop(context, e.key),
+            ),
+        ]),
+      ),
+    );
+    if (mounted && chosen != null) await _setPref(key, chosen);
+  }
+
+  Future<void> _checkUpdate({bool silent = false}) async {
+    if (checking) return;
+    setState(() { checking = true; if (!silent) updateNote = 'Checking'; });
+    try {
+      final found = await checkForUpdate();
+      if (!mounted) return;
+      setState(() { update = found; updateNote = found == null ? 'Kitsu is up to date' : 'Version ${found.version} is ready'; });
+    } catch (_) {
+      if (mounted) setState(() => updateNote = silent ? 'Not checked yet' : 'Could not check. Try again when you are online');
+    } finally {
+      if (mounted) setState(() => checking = false);
+    }
+  }
+
+  Future<void> _install() async {
+    final u = update;
+    if (u == null) return;
+    final ok = await launchUrl(Uri.parse(u.url), mode: LaunchMode.externalApplication);
+    if (!ok && mounted) _say('Could not open the download link');
   }
 
   void _say(String text) => ScaffoldMessenger.of(context)
@@ -59,18 +131,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (!mounted) return;
       setState(() => values[key] = before);
       _say(friendly(e));
-    }
-  }
-
-  Future<void> _clear() async {
-    try {
-      await ask('clear_storage');
-      final bytes = await ask('storage_bytes') as num;
-      if (!mounted) return;
-      setState(() => used = bytes);
-      _say('Saved videos removed');
-    } catch (e) {
-      if (mounted) _say(friendly(e));
     }
   }
 
@@ -95,7 +155,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
       ),
     );
-    if (code != null) await _set('subtitle_language', code);
+    if (mounted && code != null) await _set('subtitle_language', code);
   }
 
   @override
@@ -124,21 +184,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
               const Text('Settings', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w700, letterSpacing: -0.4)),
               const SizedBox(height: 4),
               const Text('Changes save as you make them.', style: TextStyle(color: muted)),
-              SettingsSection(title: 'Storage', rows: [
-                SettingRow(
-                  title: 'Saved videos',
-                  hint: (used ?? 0) <= 0 ? 'Nothing is stored.' : '${sizeLabel(used!)} on this phone.',
-                  trailing: RowButton(label: 'Clear', onTap: _clear),
-                ),
-                SettingRow(
-                  title: 'Delete after watching',
-                  hint: 'Frees space when you leave a video. Off by default, so a video you watched again starts at once.',
-                  trailing: KitsuSwitch(on: values['auto_clear'] == 'on', onChanged: (v) => _set('auto_clear', v ? 'on' : 'off')),
-                ),
-              ]),
               SettingsSection(title: 'Playback', rows: [
                 SettingRow(
-                  title: 'Subtitle language',
+                  title: 'Play the next episode',
+                  hint: 'Starts the next episode when one ends.',
+                  trailing: KitsuSwitch(on: prefs['autoNext'] != false, onChanged: (v) => _setPref('autoNext', v)),
+                ),
+                SettingRow(title: 'Skip intros', hint: 'Jumps past the opening when the show has one.', trailing: KitsuSwitch(on: prefs['autoSkipIntro'] == true, onChanged: (v) => _setPref('autoSkipIntro', v))),
+                SettingRow(title: 'Skip endings', hint: 'Jumps past the ending credits.', trailing: KitsuSwitch(on: prefs['autoSkipOutro'] == true, onChanged: (v) => _setPref('autoSkipOutro', v))),
+                SettingRow(
+                  title: 'Picture fit',
+                  hint: 'How the video fills the screen.',
+                  onTap: () => _pickPref('fit', 'Picture fit', const {'contain': 'Fit', 'cover': 'Fill and crop', 'fill': 'Stretch'}, 'contain'),
+                  trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Text({'contain': 'Fit', 'cover': 'Fill and crop', 'fill': 'Stretch'}[prefs['fit']] ?? 'Fit', style: const TextStyle(color: muted)),
+                    const Icon(Icons.chevron_right_rounded, color: muted),
+                  ]),
+                ),
+              ]),
+              SettingsSection(title: 'Subtitles', rows: [
+                SettingRow(
+                  title: 'Language',
                   hint: 'Chosen when a video has subtitles in this language.',
                   onTap: _pickLanguage,
                   trailing: Row(
@@ -149,6 +215,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ],
                   ),
                 ),
+                SettingRow(
+                  title: 'Size',
+                  onTap: () => _pickPref('subSize', 'Subtitle size', const {'small': 'Small', 'medium': 'Medium', 'large': 'Large'}, 'medium'),
+                  trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Text({'small': 'Small', 'medium': 'Medium', 'large': 'Large'}[prefs['subSize']] ?? 'Medium', style: const TextStyle(color: muted)),
+                    const Icon(Icons.chevron_right_rounded, color: muted),
+                  ]),
+                ),
+                SettingRow(
+                  title: 'Style',
+                  onTap: () => _pickPref('subStyle', 'Subtitle style', const {'outline': 'Outline', 'box': 'Box'}, 'outline'),
+                  trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Text({'outline': 'Outline', 'box': 'Box'}[prefs['subStyle']] ?? 'Outline', style: const TextStyle(color: muted)),
+                    const Icon(Icons.chevron_right_rounded, color: muted),
+                  ]),
+                ),
               ]),
               SettingsSection(title: 'Notifications', rows: [
                 SettingRow(
@@ -157,16 +239,54 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   trailing: KitsuSwitch(
                     on: values['notify_episodes'] == 'on',
                     onChanged: (v) async {
-                      if (v && !await allowAlerts()) return _say('Alerts are blocked. Allow notifications for Kitsu in the phone settings.');
+                      if (v && !await allowAlerts()) {
+                        if (mounted) _say('Alerts are blocked. Allow notifications for Kitsu in the phone settings.');
+                        return;
+                      }
+                      if (!mounted) return;
+                      final prev = values['notify_episodes'];
                       setState(() => values['notify_episodes'] = v ? 'on' : 'off');
-                      await setAlerts(v);
-                      if (v) await testAlert();
+                      try {
+                        await setAlerts(v);
+                        if (v) await testAlert();
+                      } catch (e) {
+                        if (mounted) {
+                          setState(() => values['notify_episodes'] = prev ?? 'off');
+                          _say(friendly(e));
+                        }
+                      }
                     },
                   ),
                 ),
+                SettingRow(
+                  title: 'Try it',
+                  hint: 'Sends a sample alert now.',
+                  trailing: RowButton(label: 'Send', onTap: () async {
+                    if (!await allowAlerts()) {
+                      if (mounted) _say('Alerts are blocked. Allow notifications for Kitsu in the phone settings.');
+                      return;
+                    }
+                    await testAlert();
+                  }),
+                ),
               ]),
-              const SettingsSection(title: 'About', rows: [
-                SettingRow(title: 'Kitsu', hint: 'Anime, movies and TV in one place', trailing: Text('Version 0.1.0', style: TextStyle(color: muted))),
+              SettingsSection(title: 'About', rows: [
+                SettingRow(title: 'Kitsu', hint: 'Anime, movies and TV in one place', trailing: Text(version.isEmpty ? '' : 'Version $version', style: const TextStyle(color: muted))),
+                SettingRow(
+                  title: 'Updates',
+                  hint: updateNote,
+                  trailing: update != null
+                      ? RowButton(label: 'Download', onTap: _install)
+                      : RowButton(label: checking ? 'Checking' : 'Check', onTap: checking ? () {} : () => _checkUpdate()),
+                ),
+              ]),
+              SettingsSection(title: 'Help and legal', rows: [
+                for (final e in const {'faq': 'FAQ', 'terms': 'Terms of Service', 'privacy': 'Privacy Policy'}.entries)
+                  SettingRow(
+                    title: e.value,
+                    onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => InfoScreen(page: e.key))),
+                    trailing: const Icon(Icons.chevron_right_rounded, color: muted),
+                  ),
               ]),
             ],
           ),

@@ -16,6 +16,7 @@ const _task = 'kitsu-episode-alerts';
 
 final _plugin = FlutterLocalNotificationsPlugin();
 bool _ready = false;
+bool _checking = false;
 
 Future<void> _initNotifications() async {
   if (_ready) return;
@@ -41,23 +42,37 @@ Future<void> testAlert() async {
 
 /// Looks for episodes that aired since the last check and notifies for each one on the Watching list.
 Future<void> checkEpisodes() async {
-  if (await ask('get_setting', {'key': _setting}) != 'on') return;
-  await _initNotifications();
-  final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-  final last = int.tryParse(await ask('get_setting', {'key': 'notify_last'}) as String? ?? '') ?? now;
-  final watching = {for (final e in (await ask('watchlist', {'status': 'Watching'})) as List<dynamic>) ((e as Map)['anime'] as Map)['id']};
-  if (watching.isNotEmpty) {
-    final schedule = (await ask('airing_schedule')) as List<dynamic>;
-    for (final s in schedule.cast<Map<String, dynamic>>()) {
-      final anime = s['anime'] as Map<String, dynamic>;
-      final airing = s['airing'] as Map<String, dynamic>;
-      final at = airing['airs_at'] as int;
-      if (watching.contains(anime['id']) && at <= now && at > last) {
-        await _plugin.show(id: (anime['id'] as int) * 1000 + (airing['episode'] as int) % 1000, title: anime['title'] as String, body: 'Episode ${airing['episode']} is out now', notificationDetails: _details);
+  if (_checking) return;
+  _checking = true;
+  try {
+    if (await ask('get_setting', {'key': _setting}) != 'on') return;
+    await _initNotifications();
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final last = int.tryParse(await ask('get_setting', {'key': 'notify_last'}) as String? ?? '') ?? now;
+    final watching = {for (final e in (await ask('watchlist', {'status': 'Watching'})) as List<dynamic>) ((e as Map)['anime'] as Map)['id']};
+    if (watching.isNotEmpty) {
+      final seen = <String>{};
+      for (var page = 1; page <= 5; page++) {
+        final items = ((await ask('latest_episodes', {'page': page})) as List<dynamic>).cast<Map<String, dynamic>>();
+        if (items.isEmpty) break;
+        var oldest = now;
+        for (final s in items) {
+          final anime = s['anime'] as Map<String, dynamic>;
+          final airing = s['airing'] as Map<String, dynamic>;
+          final at = airing['airs_at'] as int;
+          if (at < oldest) oldest = at;
+          final key = '${anime['id']}:${airing['episode']}';
+          if (watching.contains(anime['id']) && at <= now && at > last && seen.add(key)) {
+            await _plugin.show(id: (anime['id'] as int) * 1000 + (airing['episode'] as int) % 1000, title: anime['title'] as String, body: 'Episode ${airing['episode']} is out now', notificationDetails: _details);
+          }
+        }
+        if (oldest <= last) break;
       }
     }
+    await ask('set_setting', {'key': 'notify_last', 'value': '$now'});
+  } finally {
+    _checking = false;
   }
-  await ask('set_setting', {'key': 'notify_last', 'value': '$now'});
 }
 
 /// Runs in the background, with the app closed. It opens the core the same way the app does.
@@ -70,10 +85,10 @@ void alertsDispatcher() {
       final dir = await getApplicationSupportDirectory();
       await startCore(dir.path);
       await checkEpisodes();
+      return true;
     } catch (_) {
-      // The next scheduled check tries again.
+      return false;
     }
-    return true;
   });
 }
 

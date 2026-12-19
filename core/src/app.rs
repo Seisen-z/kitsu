@@ -4,7 +4,7 @@
 use crate::anilist::{random_seed, unix_now, HttpTransport};
 use crate::error::{CoreError, ErrorKind, Result};
 use crate::model::*;
-use crate::{is_cinema, releases, AniList, CachedTransport, Cinema, CinemaKind, CinemaOrder, Db, Playback, SearchFilters, SeisenProvider, SharedDb, TorrentioProvider};
+use crate::{is_cinema, releases, AniList, CachedTransport, Cinema, CinemaKind, CinemaOrder, Db, HlsProvider, Playback, SearchFilters, SharedDb};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
@@ -77,7 +77,11 @@ impl App {
             "releases" => {
                 let anime: AnimeSummary = arg(&args, "anime")?;
                 let episode: u32 = arg(&args, "episode")?;
-                json(if is_cinema(anime.id) { releases(&TorrentioProvider::new(), &anime, episode).await? } else { releases(&SeisenProvider::new(), &anime, episode).await? })
+                if is_cinema(anime.id) {
+                    json(crate::consumet::default_cinema_releases(&anime, episode).await?)
+                } else {
+                    json(releases(&HlsProvider::new(), &anime, episode).await?)
+                }
             }
             "file_skip_times" => json(self.playback.file_skip(&arg::<String>(&args, "stream_id")?).await),
             "skip_times" => json(crate::skip_times(arg(&args, "mal_id")?, arg(&args, "episode")?, arg(&args, "length").unwrap_or(0.0)).await?),

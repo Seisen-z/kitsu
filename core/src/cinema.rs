@@ -91,7 +91,16 @@ impl HttpJson {
     /// `idle` is how long the catalog may go quiet; `total` caps the whole download. Series pages
     /// carry every episode, so they are big and a phone connection needs more than a few seconds.
     fn with_timeouts(idle: Duration, total: Duration) -> Self {
-        let client = reqwest::Client::builder().user_agent("Kitsu/0.1").connect_timeout(Duration::from_secs(10)).read_timeout(idle).timeout(total).build().expect("http client");
+        let client = reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+            // Top lists redirect to this host, and some phone networks cannot look it up. It sits behind the same
+            // Cloudflare addresses as the main catalog host, so those are given directly. The name is still used for TLS.
+            .resolve_to_addrs("cinemeta-catalogs.strem.io", &[std::net::SocketAddr::from(([104, 17, 89, 107], 443)), std::net::SocketAddr::from(([104, 17, 88, 107], 443))])
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(idle)
+            .timeout(total)
+            .build()
+            .expect("http client");
         Self { client }
     }
 }

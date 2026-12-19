@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, toCoreError } from "../api";
 import { Icon } from "../components/Icon";
 import { PosterCard, PosterGrid, PosterSkeletons } from "../components/PosterCard";
@@ -15,25 +15,31 @@ export function Credit({ id, name }: { id: number; name: string }) {
   const [more, setMore] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<CoreError | null>(null);
+  const runRef = useRef(0);
 
   const load = useCallback(async (next: number) => {
+    const run = ++runRef.current;
     setLoading(true);
     setError(null);
     try {
       const found = await api.creditTitles(id, name, next);
+      if (run !== runRef.current) return;
       // A page asked for twice replaces itself rather than repeating.
       setItems((old) => (next === 1 ? found.items : [...old, ...found.items.filter((a) => !old.some((o) => o.id === a.id))]));
       setMore(found.more);
       setPage(next);
     } catch (e) {
-      setError(toCoreError(e));
+      if (run === runRef.current) setError(toCoreError(e));
     } finally {
-      setLoading(false);
+      if (run === runRef.current) setLoading(false);
     }
   }, [id, name]);
 
   useEffect(() => {
     void load(1);
+    return () => {
+      runRef.current += 1;
+    };
   }, [load]);
 
   return (
@@ -54,7 +60,7 @@ export function Credit({ id, name }: { id: number; name: string }) {
       {!loading && !error && items.length === 0 && <Empty>Nothing found for {name}</Empty>}
       {items.length > 0 && more && !error && (
         <div className="mt-8 flex justify-center">
-          <Button variant="secondary" onClick={() => load(page + 1)}>{loading ? "Loading" : "Load more"}</Button>
+          <Button variant="secondary" disabled={loading} onClick={() => load(page + 1)}>{loading ? "Loading" : "Load more"}</Button>
         </div>
       )}
     </div>

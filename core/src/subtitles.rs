@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Cue {
@@ -51,6 +52,7 @@ struct State {
 pub struct Scan {
     state: Mutex<State>,
     cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
     /// Seconds the player asked to be read next (as f64 bits), or `NO_FOCUS`.
     focus: Arc<AtomicU64>,
 }
@@ -59,7 +61,8 @@ const NO_FOCUS: u64 = u64::MAX;
 
 impl Drop for Scan {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.store(true, Ordering::Release);
+        self.cancel_notify.notify_waiters();
     }
 }
 
@@ -67,13 +70,31 @@ impl Scan {
     /// Starts scanning in the background. Must run inside a tokio runtime.
     pub fn start(source: Arc<dyn StreamSource>) -> Arc<Self> {
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
         let focus = Arc::new(AtomicU64::new(NO_FOCUS));
-        let scan = Arc::new(Self { state: Mutex::new(State::default()), cancel: cancel.clone(), focus: focus.clone() });
+        let scan = Arc::new(Self {
+            state: Mutex::new(State::default()),
+            cancel: cancel.clone(),
+            cancel_notify: cancel_notify.clone(),
+            focus: focus.clone(),
+        });
         let handle = Handle::current();
         // The worker holds only a weak link to the result, so dropping the scan ends it.
         let weak = Arc::downgrade(&scan);
         tokio::task::spawn_blocking(move || {
-            let open = || BufReader::with_capacity(1 << 18, SyncReader { source: source.clone(), handle: handle.clone(), pos: 0, reader: None, cancel: cancel.clone() });
+            let open = || {
+                BufReader::with_capacity(
+                    1 << 18,
+                    SyncReader {
+                        source: source.clone(),
+                        handle: handle.clone(),
+                        pos: 0,
+                        reader: None,
+                        cancel: cancel.clone(),
+                        cancel_notify: cancel_notify.clone(),
+                    },
+                )
+            };
             if let Err(e) = run(open, &weak, &focus) {
                 eprintln!("[subs] scan ended early: {e}");
             }
@@ -352,21 +373,47 @@ struct SyncReader {
     pos: u64,
     reader: Option<crate::server::Reader>,
     cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
 }
 
 impl Read for SyncReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "scan stopped"));
         }
         if self.pos >= self.source.len() {
             return Ok(0);
         }
+        let cancel = &self.cancel;
+        let notify = &self.cancel_notify;
         if self.reader.is_none() {
-            self.reader = Some(self.handle.block_on(self.source.open(self.pos))?);
+            let opened = self.handle.block_on(async {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                if cancel.load(Ordering::Acquire) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "scan stopped"));
+                }
+                tokio::select! {
+                    biased;
+                    _ = &mut notified => Err(io::Error::new(io::ErrorKind::Interrupted, "scan stopped")),
+                    res = self.source.open(self.pos) => res,
+                }
+            })?;
+            self.reader = Some(opened);
         }
         let reader = self.reader.as_mut().expect("reader opened above");
-        let n = self.handle.block_on(reader.read(buf))?;
+        let n = self.handle.block_on(async {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "scan stopped"));
+            }
+            tokio::select! {
+                biased;
+                _ = &mut notified => Err(io::Error::new(io::ErrorKind::Interrupted, "scan stopped")),
+                res = reader.read(buf) => res,
+            }
+        })?;
         self.pos += n as u64;
         Ok(n)
     }

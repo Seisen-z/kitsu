@@ -1,0 +1,371 @@
+{
+ "faq": {
+  "title": "FAQ",
+  "subtitle": "Common issues and how to fix them.",
+  "guidelines": {
+   "title": "General Guidelines:",
+   "items": [
+    "Check your internet first. A slow or dropped connection causes most errors.",
+    "Tap Try again, or close the video and open it again.",
+    "If a movie or show fails, try another quality or another file from the Quality menu.",
+    "Update Kitsu to the latest version from Settings.",
+    "Restart the app if something stays stuck.",
+    "Anime and movies come from different places, so one can work while the other is slow."
+   ]
+  },
+  "groups": [
+   {
+    "name": "Playback issues",
+    "items": [
+     {
+      "q": "Video won't load or stays on the loading screen",
+      "a": "Check your internet, then close the video and open it again. If it still fails, open the Quality menu and pick another quality. For movies and TV you can also try another file."
+     },
+     {
+      "q": "Video buffers a lot",
+      "a": "Pick a lower quality in the Quality menu. 1080p needs a fast, steady connection. The loaded part of the bar shows how far ahead the video is ready."
+     },
+     {
+      "q": "It says this looks like a different video",
+      "a": "Some files are mislabeled by their source. When a file's length does not match the movie, Kitsu offers Try another file. You can also keep watching."
+     },
+     {
+      "q": "The sound or language is wrong",
+      "a": "Open the Audio menu in the player and choose another track. Movies and TV show English tracks only."
+     },
+     {
+      "q": "This video cannot be played here",
+      "a": "That file is not available right now. Open the Quality menu and try another quality or file."
+     }
+    ]
+   },
+   {
+    "name": "Subtitles",
+    "items": [
+     {
+      "q": "Subtitles aren't showing",
+      "a": "Open the Subtitles menu in the player and pick a language. Movies and TV get their subtitles from a subtitle service, which can be slow. Wait a moment and open the menu again."
+     },
+     {
+      "q": "Can I change how subtitles look?",
+      "a": "Yes. Settings has the subtitle language, size and style. You can also change them while you watch."
+     }
+    ]
+   },
+   {
+    "name": "Downloads (phone)",
+    "items": [
+     {
+      "q": "How do I watch without internet?",
+      "a": "Tap the download icon on an episode or a movie, then open the Downloads tab. Finished downloads play without internet."
+     },
+     {
+      "q": "A download stopped",
+      "a": "Open the Downloads tab. If it stopped halfway, start it again: it carries on from where it stopped when the source allows it."
+     },
+     {
+      "q": "How do I free space?",
+      "a": "Open the Downloads tab and tap the bin icon on a download."
+     }
+    ]
+   },
+   {
+    "name": "Your list and data",
+    "items": [
+     {
+      "q": "Where is my watchlist kept?",
+      "a": "On your device only, in a local database. Kitsu has no accounts. On PC you can export your history from Settings and import it on another device."
+     },
+     {
+      "q": "Where does the show data come from?",
+      "a": "Anime titles, covers, schedules and episodes come from AniList. Movies and TV come from the Cinemeta catalog."
+     }
+    ]
+   },
+   {
+    "name": "Skipping",
+    "items": [
+     {
+      "q": "Can Kitsu skip intros and endings?",
+      "a": "Yes. Turn on Skip intros and Skip endings in Settings. It works when the show has known intro and ending times. You can also tap Skip while it plays."
+     },
+     {
+      "q": "What does Auto quality do?",
+      "a": "Auto starts with the best match for your screen, usually 1080p, for the title you picked. It never changes to a different title. If you pick a quality yourself, Kitsu keeps it."
+     }
+    ]
+   },
+   {
+    "name": "Updates",
+    "items": [
+     {
+      "q": "How do I update Kitsu?",
+      "a": "PC checks for updates by itself and asks before installing. On the phone, open Settings and tap Check under Updates."
+     },
+     {
+      "q": "It says it can't connect",
+      "a": "Check your internet and try again. If other apps work and Kitsu does not, tell us on our GitHub page."
+     }
+    ]
+   }
+  ]
+ },
+ "terms": {
+  "title": "Terms of Service",
+  "tag": "TERMS",
+  "subtitle": "Clear rules for using Kitsu, including what it does, what it doesn't, and what is up to you.",
+  "updated": "Last updated: 2026-12-19",
+  "note": {
+   "title": "Plain-language summary",
+   "body": "This page explains in simple words how Kitsu works. It is general information, not legal advice."
+  },
+  "sections": [
+   {
+    "heading": "Acceptance of Terms",
+    "paragraphs": [
+     "These Terms of Service (\"Terms\") cover your use of Kitsu (the \"App\"). By using the App you agree to them. If you do not agree, do not use it.",
+     "We may update these Terms as Kitsu changes. The \"Last updated\" date above shows when. Using the App after a change means you accept the updated Terms."
+    ]
+   },
+   {
+    "heading": "Eligibility",
+    "badge": "Age 13+",
+    "paragraphs": [
+     "You must be at least 13 years old to use Kitsu. If you are under the age of majority where you live, use it with the consent of a parent or guardian."
+    ]
+   },
+   {
+    "heading": "What Kitsu is",
+    "paragraphs": [
+     "Kitsu is a personal tool to track what you watch and play it. It shows information from public catalogs and plays links that outside sources provide."
+    ],
+    "cards": [
+     {
+      "title": "Kitsu does not host video",
+      "bullets": [
+       "It does not store, upload or sell any video.",
+       "Playback comes from third-party sources that Kitsu does not control.",
+       "Sources can be slow, change or disappear without notice."
+      ]
+     }
+    ]
+   },
+   {
+    "heading": "Your responsibility",
+    "paragraphs": [
+     "Whether a title may be watched or saved where you live depends on local law and on the rights holders. You are responsible for what you open with Kitsu."
+    ],
+    "cards": [
+     {
+      "title": "Use Kitsu only for content you are allowed to watch",
+      "bullets": [
+       "Follow the copyright laws that apply to you.",
+       "Do not use Kitsu to break the law or the rights of others.",
+       "Do not use it to harm the sources or services it connects to."
+      ]
+     }
+    ]
+   },
+   {
+    "heading": "Downloads",
+    "paragraphs": [
+     "Downloads on the phone are for your own offline viewing on your own device."
+    ],
+    "cards": [
+     {
+      "title": "Personal use only",
+      "bullets": [
+       "Do not share, sell or redistribute downloaded files.",
+       "You can delete a download at any time from the Downloads tab."
+      ]
+     }
+    ]
+   },
+   {
+    "heading": "License to use the App",
+    "paragraphs": [
+     "We give you a limited, personal, non-exclusive, non-transferable and revocable license to use Kitsu for your own lawful, non-commercial use. All rights not stated here are kept by the makers."
+    ]
+   },
+   {
+    "heading": "Prohibited use",
+    "badge": "Rules",
+    "paragraphs": [
+     "Do not do any of the following:"
+    ],
+    "cards": [
+     {
+      "title": "Reverse engineering and copying",
+      "body": "Do not decompile, resell or republish the App, except where the law allows it."
+     },
+     {
+      "title": "Abusing services",
+      "body": "Do not overload or attack the catalogs, sources and subtitle services Kitsu connects to."
+     },
+     {
+      "title": "Removing protections",
+      "body": "Do not remove or bypass the App's update checks or safeguards."
+     }
+    ]
+   },
+   {
+    "heading": "Availability and changes",
+    "paragraphs": [
+     "Kitsu may change, stop working for a title, or be discontinued at any time. We do not promise that any title or source will always be available."
+    ]
+   },
+   {
+    "heading": "Disclaimers and liability",
+    "cards": [
+     {
+      "title": "Disclaimers",
+      "body": "To the extent the law allows, Kitsu is provided \"as is\" and \"as available\", without warranties of any kind, including fitness for a particular purpose and non-infringement."
+     },
+     {
+      "title": "Limitation of liability",
+      "body": "To the extent the law allows, the makers are not liable for indirect, incidental or consequential damages, or for loss of data, arising from your use of Kitsu."
+     }
+    ]
+   },
+   {
+    "heading": "Contact",
+    "paragraphs": [
+     "Questions about these Terms? Open an issue on our GitHub page: github.com/Seisen-z/kitsu."
+    ]
+   }
+  ]
+ },
+ "privacy": {
+  "title": "Privacy Policy",
+  "tag": "PRIVACY",
+  "subtitle": "A clear explanation of what Kitsu keeps, what it sends out, and the choices you have.",
+  "updated": "Last updated: 2026-12-19",
+  "note": {
+   "title": "Plain-language summary",
+   "body": "This page explains in simple words how Kitsu works. It is general information, not legal advice."
+  },
+  "sections": [
+   {
+    "heading": "Overview",
+    "paragraphs": [
+     "This policy explains how Kitsu handles information when you use the App.",
+     "Kitsu has no accounts, no sign in, no analytics and no advertising."
+    ],
+    "highlights": [
+     {
+      "title": "We do not sell your data",
+      "body": "Your list, progress and downloads stay on your device. We do not sell or share them."
+     },
+     {
+      "title": "No tracking",
+      "body": "Kitsu does not include analytics or ad trackers."
+     }
+    ]
+   },
+   {
+    "heading": "What stays on your device",
+    "paragraphs": [
+     "These are stored only on your device:"
+    ],
+    "cards": [
+     {
+      "title": "Your library",
+      "bullets": [
+       "Watchlist and watch status",
+       "Episode progress and where you stopped"
+      ]
+     },
+     {
+      "title": "Settings",
+      "bullets": [
+       "Language, subtitle and playback choices",
+       "Notification choices"
+      ]
+     },
+     {
+      "title": "Downloads (phone)",
+      "bullets": [
+       "Videos you chose to download",
+       "Their progress and size"
+      ]
+     }
+    ]
+   },
+   {
+    "heading": "What Kitsu sends out",
+    "paragraphs": [
+     "To work, Kitsu contacts other services. They can see your IP address and the request, as with any website."
+    ],
+    "cards": [
+     {
+      "title": "Catalogs",
+      "bullets": [
+       "AniList, for anime titles, covers and schedules",
+       "The Cinemeta catalog, for movies and TV"
+      ]
+     },
+     {
+      "title": "Sources and subtitles",
+      "bullets": [
+       "The source that provides the episode or movie you chose",
+       "A subtitle service, for movie and TV subtitles"
+      ]
+     },
+     {
+      "title": "Updates",
+      "bullets": [
+       "GitHub, to look for a newer version of the App"
+      ]
+     }
+    ],
+    "footnote": "To be clear: Kitsu does not send your watchlist or progress to any server."
+   },
+   {
+    "heading": "Discord (PC only)",
+    "paragraphs": [
+     "If Show on Discord is on in Settings, the title you are watching is shown on your Discord profile while Discord is open. Turn it off in Settings at any time."
+    ]
+   },
+   {
+    "heading": "Notifications",
+    "paragraphs": [
+     "New episode alerts are made on your device from your Watching list. Nothing about your list is sent to a server for them. You can turn them off in Settings or in your phone's settings."
+    ]
+   },
+   {
+    "heading": "Your control",
+    "paragraphs": [
+     "You are in charge of what is kept."
+    ],
+    "highlights": [
+     {
+      "title": "Delete downloads",
+      "body": "Remove a download from the Downloads tab to free its space."
+     },
+     {
+      "title": "Export and delete",
+      "body": "On PC, export your history from Settings. Uninstalling Kitsu removes its data from your device."
+     }
+    ]
+   },
+   {
+    "heading": "Children",
+    "paragraphs": [
+     "Kitsu is not made for children under 13 and does not knowingly collect their data."
+    ]
+   },
+   {
+    "heading": "Changes to this policy",
+    "paragraphs": [
+     "If this policy changes, the new version will be in the App and the \"Last updated\" date will change."
+    ]
+   },
+   {
+    "heading": "Contact",
+    "paragraphs": [
+     "Privacy questions or requests? Open an issue on our GitHub page: github.com/Seisen-z/kitsu."
+    ]
+   }
+  ]
+ }
+}

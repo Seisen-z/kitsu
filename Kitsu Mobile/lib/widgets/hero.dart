@@ -30,8 +30,9 @@ class _HeroCarouselState extends State<HeroCarousel> {
   void initState() {
     super.initState();
     timer = Timer.periodic(const Duration(seconds: 6), (_) {
-      if (!controller.hasClients || widget.items.length < 2) return;
-      controller.animateToPage((page + 1) % widget.items.length, duration: const Duration(milliseconds: 350), curve: Curves.easeOut);
+      final count = widget.items.length.clamp(0, 6);
+      if (!controller.hasClients || count < 2) return;
+      controller.animateToPage((page + 1) % count, duration: const Duration(milliseconds: 350), curve: Curves.easeOut);
     });
   }
 

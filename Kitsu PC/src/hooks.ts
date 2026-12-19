@@ -87,6 +87,7 @@ export function usePaged<T>(fetchPage: (page: number) => Promise<T[]>, deps: unk
 
   useEffect(() => {
     state.current.done = false;
+    state.current.page = 0;
     setDone(false);
     setItems([]);
     load(1);

@@ -121,8 +121,16 @@ impl Db {
             }
             if !p.finished {
                 out.push(ContinueItem { anime: entry.anime, episode: p.episode, position_s: p.position_s, duration_s: p.duration_s });
-            } else if let Some(next) = next_episode(p.episode, entry.anime.episodes) {
-                out.push(ContinueItem { anime: entry.anime, episode: next, position_s: 0.0, duration_s: 0.0 });
+            } else {
+                let next = if crate::cinema::is_cinema(p.anime_id) && !is_movie {
+                    // Cinema TV episodes are encoded as season * 1000 + episode, so compare watched count instead.
+                    entry.anime.episodes.is_none_or(|t| entry.episodes_watched < t).then_some(p.episode + 1)
+                } else {
+                    next_episode(p.episode, entry.anime.episodes)
+                };
+                if let Some(next) = next {
+                    out.push(ContinueItem { anime: entry.anime, episode: next, position_s: 0.0, duration_s: 0.0 });
+                }
             }
         }
         Ok(out)
@@ -291,6 +299,16 @@ mod tests {
         assert_eq!(movies, vec![movie]);
         let shows: Vec<u32> = db.continue_list(8, Scope::Shows).unwrap().iter().map(|c| c.anime.id).collect();
         assert_eq!(shows, vec![show]);
+    }
+
+    #[test]
+    fn continue_watching_advances_cinema_tv_shows() {
+        let db = Db::in_memory().unwrap();
+        let show = crate::cinema::BASE + 42;
+        db.start_watching(&crate::model::AnimeSummary { format: Some("TV".into()), ..anime(show, Some(20)) }, 1).unwrap();
+        db.save_progress(show, 1001, 2300.0, 2400.0, 10).unwrap();
+        let c = db.continue_list(8, Scope::Shows).unwrap().remove(0);
+        assert_eq!((c.anime.id, c.episode, c.position_s), (show, 1002, 0.0));
     }
 
     #[test]

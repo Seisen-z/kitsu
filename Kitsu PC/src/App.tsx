@@ -33,7 +33,7 @@ function Screen() {
     case "schedule": return <Schedule />;
     case "watchlist": return <Watchlist />;
     case "settings": return <Settings />;
-    case "credit": return <Credit key={route.person} id={route.id} name={route.person} />;
+    case "credit": return <Credit key={`${route.id}-${route.person}`} id={route.id} name={route.person} />;
     case "details": return <Details key={route.id} id={route.id} episode={route.episode} />;
     case "player": return <Player key={`${route.episode}-${route.input}`} anime={route.anime} episode={route.episode} input={route.input} />;
   }

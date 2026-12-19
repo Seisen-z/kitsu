@@ -1,8 +1,18 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
+
+// Release signing: from android/key.properties on this PC, or from the KITSU_KEYSTORE_* variables in CI.
+val keys = Properties().apply {
+    val f = rootProject.file("key.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+val keystorePath = keys.getProperty("storeFile") ?: System.getenv("KITSU_KEYSTORE_PATH")
+val keystorePassword = keys.getProperty("storePassword") ?: System.getenv("KITSU_KEYSTORE_PASSWORD")
 
 android {
     namespace = "com.kitsu.kitsu"
@@ -32,11 +42,21 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (keystorePath != null && keystorePassword != null) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = keystorePassword
+                keyAlias = keys.getProperty("keyAlias") ?: "kitsu"
+                keyPassword = keys.getProperty("keyPassword") ?: keystorePassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            // The release key when there is one. Without it the debug key is used so a local release build still runs.
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
 }

@@ -1,19 +1,21 @@
 //! Local HTTP server. The player always plays `http://127.0.0.1:<port>/stream/<id>`.
 
+pub mod hls;
 mod http_source;
 mod range;
 mod source;
 pub mod transcode;
 
+pub use hls::HlsSession;
 pub use range::ByteRange;
-pub use http_source::HttpSource;
+pub use http_source::{HttpOpen, HttpSource};
 pub(crate) use source::content_type_for;
 pub use source::{FileSource, OpenFuture, Reader, StreamSource};
 
 use crate::error::{CoreError, ErrorKind, Result};
 use axum::body::Body;
-use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{Path, RawQuery, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
@@ -27,6 +29,15 @@ use tokio::task::JoinHandle;
 use tokio_util::io::ReaderStream;
 
 pub(crate) type Registry = Arc<Mutex<HashMap<String, Arc<dyn StreamSource>>>>;
+pub(crate) type SniffRegistry = Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<(String, String)>>>>;
+
+#[derive(Clone)]
+pub(crate) struct ServerState {
+    pub(crate) registry: Registry,
+    pub(crate) hls: hls::HlsRegistry,
+    pub(crate) sniffs: SniffRegistry,
+    pub(crate) port: u16,
+}
 
 /// A source the server is serving.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +50,8 @@ pub struct StreamEntry {
 pub struct StreamServer {
     addr: SocketAddr,
     registry: Registry,
+    hls: hls::HlsRegistry,
+    sniffs: SniffRegistry,
     task: JoinHandle<()>,
 }
 
@@ -52,11 +65,37 @@ impl StreamServer {
             .local_addr()
             .map_err(|e| CoreError::new(ErrorKind::Network, format!("Could not start the local server: {e}")))?;
         let registry = Registry::default();
-        let app = Router::new().route("/stream/{id}", get(serve)).route("/audio/{id}", get(transcode::serve)).with_state(registry.clone());
+        let hls = hls::HlsRegistry::default();
+        let sniffs = SniffRegistry::default();
+        let state = ServerState { registry: registry.clone(), hls: hls.clone(), sniffs: sniffs.clone(), port: addr.port() };
+        let app = Router::new()
+            .route("/stream/{id}", get(serve))
+            .route("/audio/{id}", get(transcode::serve))
+            .route("/hls/{id}/master.m3u8", get(hls::serve_master))
+            .route("/hls/{id}/seg", get(hls::serve_seg))
+            .route("/sniff/{token}", get(serve_sniff))
+            .with_state(state);
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Ok(Self { addr, registry, task })
+        Ok(Self { addr, registry, hls, sniffs, task })
+    }
+
+    pub fn register_sniff(&self) -> (String, tokio::sync::oneshot::Receiver<(String, String)>) {
+        let token = new_id();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.sniffs.lock().unwrap_or_else(|e| e.into_inner()).insert(token.clone(), tx);
+        (token, rx)
+    }
+
+    pub fn cancel_sniff(&self, token: &str) {
+        self.sniffs.lock().unwrap_or_else(|e| e.into_inner()).remove(token);
+    }
+
+    pub fn complete_sniff(&self, token: &str, url: String, referer: String) {
+        if let Some(tx) = self.sniffs.lock().unwrap_or_else(|e| e.into_inner()).remove(token) {
+            let _ = tx.send((url, referer));
+        }
     }
 
     pub fn port(&self) -> u16 {
@@ -69,6 +108,12 @@ impl StreamServer {
         StreamEntry { url: format!("http://127.0.0.1:{}/stream/{id}", self.addr.port()), id }
     }
 
+    pub fn add_hls(&self, session: HlsSession) -> StreamEntry {
+        let id = new_id();
+        self.hls.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), Arc::new(session));
+        StreamEntry { url: format!("http://127.0.0.1:{}/hls/{id}/master.m3u8", self.addr.port()), id }
+    }
+
     pub async fn add_file(&self, path: &std::path::Path) -> Result<StreamEntry> {
         Ok(self.add(Arc::new(FileSource::new(path).await?)))
     }
@@ -79,6 +124,7 @@ impl StreamServer {
 
     pub fn remove(&self, id: &str) {
         self.registry.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        self.hls.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
     }
 }
 
@@ -94,11 +140,49 @@ fn new_id() -> String {
 }
 
 fn status(code: StatusCode) -> Response {
-    Response::builder().status(code).body(Body::empty()).expect("valid response")
+    Response::builder()
+        .status(code)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(Body::empty())
+        .expect("valid response")
 }
 
-async fn serve(State(registry): State<Registry>, Path(id): Path<String>, headers: HeaderMap) -> Response {
-    let source = registry.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned();
+fn decode_query_val(raw: &str) -> String {
+    let mut bytes = Vec::with_capacity(raw.len());
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                bytes.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+async fn serve_sniff(State(state): State<ServerState>, Path(token): Path<String>, RawQuery(query): RawQuery) -> Response {
+    let q = query.as_deref().unwrap_or("");
+    let param = |name: &str| q.split('&').find_map(|p| p.strip_prefix(name)).map(decode_query_val);
+    if let Some(url) = param("u=").filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
+        let referer = param("r=").unwrap_or_default();
+        if let Some(tx) = state.sniffs.lock().unwrap_or_else(|e| e.into_inner()).remove(&token) {
+            let _ = tx.send((url, referer));
+        }
+    }
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(Body::empty())
+        .expect("valid response")
+}
+
+async fn serve(State(state): State<ServerState>, method: Method, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    let source = state.registry.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned();
     let Some(source) = source else { return status(StatusCode::NOT_FOUND) };
 
     let len = source.len();
@@ -116,10 +200,6 @@ async fn serve(State(registry): State<Registry>, Path(id): Path<String>, headers
     };
     let count = if len == 0 { 0 } else { end - start + 1 };
 
-    let reader = match source.open(start).await {
-        Ok(r) => r,
-        Err(_) => return status(StatusCode::INTERNAL_SERVER_ERROR),
-    };
     let mut res = Response::builder()
         .status(code)
         .header(header::ACCEPT_RANGES, "bytes")
@@ -130,6 +210,13 @@ async fn serve(State(registry): State<Registry>, Path(id): Path<String>, headers
     if code == StatusCode::PARTIAL_CONTENT {
         res = res.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"));
     }
+    if method == Method::HEAD {
+        return res.body(Body::empty()).expect("valid response");
+    }
+    let reader = match source.open(start).await {
+        Ok(r) => r,
+        Err(_) => return status(StatusCode::INTERNAL_SERVER_ERROR),
+    };
     res.body(Body::from_stream(ReaderStream::new(reader.take(count)))).expect("valid response")
 }
 

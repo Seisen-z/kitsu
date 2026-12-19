@@ -63,5 +63,27 @@ String mirrorTags(Json r) {
 /// All releases for one episode in the viewer's codec, best first.
 Future<List<Json>> findReleases(Json anime, int episode) async {
   final all = ((await ask('releases', {'anime': anime, 'episode': episode})) as List<dynamic>).cast<Json>();
-  return byCodec(all, await preferredCodec());
+  final list = byCodec(all, await preferredCodec());
+  return isCinema(anime) ? autoOrder(list) : list;
+}
+
+const _autoQualities = ['1080p', '720p', '2160p', '480p', '360p'];
+
+/// The order Auto tries movie and TV releases in: 1080p, then 720p, then 4K. Inside a quality, files that play
+/// easily (MP4, H.264) come before HEVC, remux, HDR, Dolby Vision and DTS.
+List<Json> autoOrder(List<Json> list) {
+  final hard = RegExp(r'hevc|x265|h\.?265|remux|\bdv\b|dolby vision|hdr|10.?bit|dts', caseSensitive: false);
+  final mp4 = RegExp('mp4', caseSensitive: false);
+  int score(Json c) {
+    final q = _autoQualities.indexOf(c['quality'] as String? ?? '');
+    final label = c['label'] as String? ?? '';
+    return (q == -1 ? _autoQualities.length : q) * 10 + (hard.hasMatch(label) ? 5 : 0) + (mp4.hasMatch(label) ? -2 : 0);
+  }
+
+  final indexed = [for (var i = 0; i < list.length; i++) (i, list[i])];
+  indexed.sort((a, b) {
+    final d = score(a.$2) - score(b.$2);
+    return d != 0 ? d : a.$1 - b.$1;
+  });
+  return [for (final e in indexed) e.$2];
 }

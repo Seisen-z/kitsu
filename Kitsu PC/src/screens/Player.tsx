@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import Hls from "hls.js";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, toCoreError } from "../api";
 import { Icon } from "../components/Icon";
 import { ControlButton, Popover, PopoverTitle, Row, Slider, Switch, Choice } from "../components/player/parts";
@@ -7,7 +9,7 @@ import { LogoLoader } from "../components/LogoLoader";
 import { Button, ErrorLine } from "../components/ui";
 import { byCodec, CodecSelect, getCodec, useCodec } from "../codec";
 import { useAsync } from "../hooks";
-import { clock, episodeName, episodeShort, isCinema, mirrors, posterGradient } from "../lib";
+import { autoOrder, autoState, isAuto, clock, episodeName, episodeShort, isCinema, mirrors, posterGradient } from "../lib";
 import { useNav } from "../nav";
 import type { AnimeSummary, Candidate, CoreError, SkipTimes, StreamHandle } from "../types";
 import { usePlayerPrefs, type Fit, type SubSize, type SubStyle } from "./playerPrefs";
@@ -24,7 +26,7 @@ const SHORTCUTS: [string, string][] = [
 
 type Menu = "episodes" | "audio" | "settings" | "more" | null;
 
-type Sub = "speed" | "mirror" | "subs" | "sync" | "keys" | null;
+type Sub = "speed" | "mirror" | "quality" | "subs" | "sync" | "keys" | null;
 
 interface Props {
   anime: AnimeSummary;
@@ -63,17 +65,30 @@ function SubLines({ lines, size, look }: { lines: { text: string }[]; size: SubS
   );
 }
 
+const isEnglishTrack = (t: { language?: string; label?: string }) =>
+  (t.language ?? "").toLowerCase().startsWith("en") || (t.label ?? "").toLowerCase().includes("english");
+/** Only the English tracks when the file has any, so a Hindi + English release shows just English. */
+const englishOnly = <T extends { language?: string; label?: string }>(list: T[]): T[] => {
+  const eng = list.filter(isEnglishTrack);
+  return eng.length > 0 ? eng : list;
+};
+
 interface AudioTrackLike { label: string; language: string; enabled: boolean }
 
 export function Player({ anime, episode, input: given }: Props) {
-  const input = given || savedMirror(anime.id, episode);
+  const input = useMemo(() => given || (isCinema(anime) ? "" : savedMirror(anime.id, episode)), [anime, episode, given]);
   const nav = useNav();
   const video = useRef<HTMLVideoElement>(null);
   const handle = useRef<StreamHandle | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const hideTimer = useRef<number>(0);
   const toastTimer = useRef<number>(0);
+  const audioCtx = useRef<AudioContext | null>(null);
   const gain = useRef<GainNode | null>(null);
+  const converting = useRef(false);
+  const hlsRef = useRef<Hls | null>(null);
+  const hlsLevelRef = useRef(-1);
+  const activeInput = useRef(input);
   const skipped = useRef({ intro: false, outro: false });
   const advanced = useRef(false);
   const showSubsRef = useRef<(on: boolean, only?: TextTrack) => void>(() => {});
@@ -86,6 +101,7 @@ export function Player({ anime, episode, input: given }: Props) {
   const [ready, setReady] = useState<number | null>(null);
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(0);
+  const [buffered, setBuffered] = useState(0);
   const [duration, setDuration] = useState(0);
   const [speed, setSpeed] = useState(1);
   const [muted, setMuted] = useState(false);
@@ -94,6 +110,10 @@ export function Player({ anime, episode, input: given }: Props) {
   const [subTrack, setSubTrack] = useState<TextTrack | null>(null);
   const [lines, setLines] = useState<{ text: string; top: boolean }[]>([]);
   const [showControls, setShowControls] = useState(true);
+  // Locked: the controls and keys do nothing until the lock is clicked.
+  const [locked, setLocked] = useState(false);
+  const lockedRef = useRef(false);
+  lockedRef.current = locked;
   const [nextEp, setNextEp] = useState<number | null>(null);
   const [menu, setMenu] = useState<Menu>(null);
   const [sub, setSub] = useState<Sub>(null);
@@ -101,6 +121,14 @@ export function Player({ anime, episode, input: given }: Props) {
   const [, tick] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
   const [mirrorList, setMirrorList] = useState<Candidate[] | null>(null);
+  const mirrorRef = useRef<Candidate[] | null>(null);
+  mirrorRef.current = mirrorList;
+  const [hlsLevels, setHlsLevels] = useState<{ index: number; label: string }[]>([]);
+  const [hlsLevel, setHlsLevel] = useState(-1);
+  const [activeHlsLevel, setActiveHlsLevel] = useState(-1);
+  const [fileAudioTracks, setFileAudioTracks] = useState<{ index: number; language: string; label: string }[]>([]);
+  const [audioIdx, setAudioIdx] = useState(0);
+  const audioIdxRef = useRef(0);
   const [codec, setCodec] = useCodec();
 
   const details = useAsync(() => api.details(anime.id), [anime.id]);
@@ -170,52 +198,49 @@ export function Player({ anime, episode, input: given }: Props) {
   const syncKey = `sync-${anime.id}`;
   const savedDelay = Number(localStorage.getItem(syncKey)) || 0;
   const delayRef = useRef(savedDelay);
-  // Movie and show subtitles come from a file made by someone else, so they can be a little off. The viewer can
-  // move them: a positive number shows each line later, a negative one earlier. Kept per title and episode.
-  const subShiftKey = `subdelay-${anime.id}-${episode}`;
-  const subShift = useRef(Number(localStorage.getItem(subShiftKey)) || 0);
-  const [subShiftMs, setSubShiftMs] = useState(subShift.current);
-  const nudgeSubs = useCallback((by: number) => {
-    const next = Math.max(-60000, Math.min(60000, Math.round(subShift.current + by)));
-    subShift.current = next;
-    setSubShiftMs(next);
-    localStorage.setItem(subShiftKey, String(next));
-  }, [subShiftKey]);
+  // Subtitles show exactly as the streaming source gives them, with no timing shift.
+  const subShift = useRef(0);
   const [delayMs, setDelayMs] = useState(savedDelay);
   const convert = useCallback(async () => {
     const v = video.current;
-    if (!v || !stream || converted.current) return;
+    if (!v || !stream || converted.current || converting.current) return;
+    const sid = stream.stream_id;
+    converting.current = true;
     say("Converting the sound for this release", 4000);
     try {
-      const fb = await api.audioFallback(stream.stream_id);
+      const fb = await api.audioFallback(sid);
+      if (handle.current?.stream_id !== sid || !video.current) return;
+      const el = video.current;
       const state = { url: fb.url, duration: fb.duration, skew: fb.skew_ms, offset: 0, reload: (async () => {}) as (at: number, play: boolean) => Promise<void> };
       const realTime = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "currentTime")!;
       // The stream can only begin on a picture keyframe, so ask where that is and count time from there.
       let loadId = 0;
       const load = async (at: number, keepPlaying: boolean) => {
         const id = ++loadId;
-        const from = await api.audioStart(stream.stream_id, at).catch(() => at);
-        if (id !== loadId) return;
+        const from = await api.audioStart(sid, at).catch(() => at);
+        if (id !== loadId || handle.current?.stream_id !== sid || !video.current) return;
         state.offset = from;
-        v.src = `${state.url}?start=${from}&delay=${delayRef.current + state.skew}`;
-        if (keepPlaying) void v.play().catch(() => {});
+        video.current.src = `${state.url}?start=${from}&delay=${delayRef.current + state.skew}&audio=${audioIdxRef.current}`;
+        if (keepPlaying) void video.current.play().catch(() => {});
       };
-      Object.defineProperty(v, "currentTime", {
+      Object.defineProperty(el, "currentTime", {
         configurable: true,
-        get: () => (realTime.get!.call(v) as number) + state.offset,
+        get: () => (realTime.get!.call(el) as number) + state.offset,
         set: (t: number) => {
           const rel = t - state.offset;
-          const loaded = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0;
-          if (rel >= 0 && rel < loaded - 1) realTime.set!.call(v, rel);
-          else void load(Math.max(0, Math.min(state.duration - 1, t)), !v.paused);
+          const loaded = el.buffered.length ? el.buffered.end(el.buffered.length - 1) : 0;
+          if (rel >= 0 && rel < loaded - 1) realTime.set!.call(el, rel);
+          else void load(Math.max(0, Math.min(state.duration - 1, t)), !el.paused);
         },
       });
-      Object.defineProperty(v, "duration", { configurable: true, get: () => state.duration });
+      Object.defineProperty(el, "duration", { configurable: true, get: () => state.duration });
       state.reload = load;
       converted.current = state;
-      void load(v.currentTime, true);
+      void load(el.currentTime, true);
     } catch (e) {
       say((e as { message?: string })?.message ?? "Could not convert the sound. Try another mirror", 7000);
+    } finally {
+      converting.current = false;
     }
   }, [stream, say]);
 
@@ -230,6 +255,29 @@ export function Player({ anime, episode, input: given }: Props) {
     if (!converted.current) await convert();
     else void converted.current.reload(v.currentTime, !v.paused);
   }, [convert, syncKey]);
+
+  const pickAudioTrack = useCallback(async (index: number, label?: string) => {
+    audioIdxRef.current = index;
+    setAudioIdx(index);
+    if (label) say(`Audio: ${label}`);
+    const v = video.current;
+    if (!v) return;
+    if (!converted.current) await convert();
+    else void converted.current.reload(v.currentTime, !v.paused);
+  }, [convert, say]);
+
+  useEffect(() => {
+    audioIdxRef.current = 0;
+    setAudioIdx(0);
+    setFileAudioTracks([]);
+    if (!stream || stream.url.includes(".m3u8") || isCinema(anime)) return;
+    let live = true;
+    api.audioTracks(stream.stream_id).then((list) => {
+      if (!live || list.length === 0) return;
+      setFileAudioTracks(list);
+    }, () => {});
+    return () => { live = false; };
+  }, [stream]);
 
   // Once something plays, the title joins the Watching list so it shows under "Last watched".
   const listed = useRef(false);
@@ -257,8 +305,111 @@ export function Player({ anime, episode, input: given }: Props) {
   }, [playing, stream, anime, episode]);
   useEffect(() => () => void api.clearPresence().catch(() => {}), []);
 
-  // A new stream is a new video: drop the time and length overrides of the converted one.
+  // Pause and clear Discord presence when the user closes to the tray.
   useEffect(() => {
+    const off = listen("kitsu://hide-to-tray", () => {
+      video.current?.pause();
+      void api.clearPresence().catch(() => {});
+    });
+    return () => {
+      void off.then((f) => f());
+    };
+  }, []);
+
+  // Keep video volume synced if saved preferences load after loadedmetadata.
+  useEffect(() => {
+    if (video.current) video.current.volume = prefs.volume;
+  }, [prefs.volume, stream]);
+
+  // Attach hls.js when playing an HLS (.m3u8) stream in WebView2/Chromium.
+  useEffect(() => {
+    const v = video.current;
+    if (!stream || !v || !stream.url.includes(".m3u8")) return;
+    if (Hls.isSupported()) {
+      const hls = new Hls({
+        lowLatencyMode: false,
+        capLevelToPlayerSize: false,
+        abrEwmaDefaultEstimate: 10_000_000,
+        maxBufferLength: 30,
+        maxMaxBufferLength: 60,
+        playlistLoadPolicy: {
+          default: {
+            maxTimeToFirstByteMs: 60_000,
+            maxLoadTimeMs: 60_000,
+            timeoutRetry: { maxNumRetry: 2, retryDelayMs: 1000, maxRetryDelayMs: 4000 },
+            errorRetry: { maxNumRetry: 3, retryDelayMs: 1000, maxRetryDelayMs: 4000 },
+          },
+        },
+      });
+      hlsRef.current = hls;
+      hlsLevelRef.current = -1;
+      hls.loadSource(stream.url);
+      hls.attachMedia(v);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        const seen = new Set<string>();
+        const levels = hls.levels
+          .map((lv, index) => {
+            const w = lv.width || 0;
+            const h = lv.height || 0;
+            const label =
+              w >= 3200 || h >= 2000 ? "2160p" :
+              w >= 2400 || h >= 1400 ? "1440p" :
+              w >= 1800 || h >= 1000 ? "1080p" :
+              w >= 1200 || h >= 700 ? "720p" :
+              w >= 800 || h >= 480 ? "480p" :
+              w >= 600 || h >= 360 ? "360p" :
+              h > 0 ? `${h}p` :
+              lv.bitrate ? `${Math.round(lv.bitrate / 1000)}k` : `Level ${index + 1}`;
+            return { index, label, rank: Math.max(w, h), bitrate: lv.bitrate || 0 };
+          })
+          .sort((a, b) => (b.rank - a.rank) || (b.bitrate - a.bitrate))
+          .filter((lv) => {
+            if (seen.has(lv.label)) return false;
+            seen.add(lv.label);
+            return true;
+          })
+          .map(({ index, label }) => ({ index, label }));
+        setHlsLevels(levels);
+        setHlsLevel(-1);
+      });
+      hls.on(Hls.Events.LEVEL_SWITCHED, (_ev, data) => {
+        setActiveHlsLevel(data.level);
+      });
+      hls.on(Hls.Events.ERROR, (_ev, data) => {
+        if (!data.fatal) return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          hls.startLoad();
+          if (hlsLevelRef.current >= 0) {
+            hls.currentLevel = hlsLevelRef.current;
+            hls.loadLevel = hlsLevelRef.current;
+          }
+        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          hls.recoverMediaError();
+          if (hlsLevelRef.current >= 0) {
+            hls.currentLevel = hlsLevelRef.current;
+            hls.loadLevel = hlsLevelRef.current;
+          }
+        } else {
+          setError({ kind: "Network", message: "Stream playback failed. Try another server." });
+        }
+      });
+      return () => {
+        hlsRef.current = null;
+        hlsLevelRef.current = -1;
+        hls.destroy();
+        setHlsLevels([]);
+        setHlsLevel(-1);
+        setActiveHlsLevel(-1);
+      };
+    }
+    if (v.canPlayType("application/vnd.apple.mpegurl")) {
+      v.src = stream.url;
+    }
+  }, [stream]);
+
+  // A new stream is a new video: drop the time/length overrides and audio boost graph of the old one.
+  useEffect(() => {
+    if (!stream) return;
     return () => {
       const v = video.current;
       if (v && converted.current) {
@@ -266,15 +417,20 @@ export function Player({ anime, episode, input: given }: Props) {
         delete (v as { duration?: number }).duration;
       }
       converted.current = null;
-      delayRef.current = 0;
-      setDelayMs(0);
+      converting.current = false;
+      if (audioCtx.current) {
+        void audioCtx.current.close().catch(() => {});
+        audioCtx.current = null;
+        gain.current = null;
+      }
     };
   }, [stream]);
 
   // Silent video: the picture plays but the sound could not be decoded. Checked twice, 5 seconds apart, while the
   // video really plays, so a short stall or a seek is not mistaken for missing sound.
   useEffect(() => {
-    if (!playing || converted.current) return;
+    // Movies and TV just stream as they are: no automatic sound conversion, so the picture never restarts or drifts.
+    if (!playing || converted.current || isCinema(anime)) return;
     const silent = () => {
       const v = video.current as (HTMLVideoElement & { webkitAudioDecodedByteCount?: number }) | null;
       return !!v && !v.paused && !v.seeking && v.readyState >= 3 && v.currentTime > 2 && v.webkitAudioDecodedByteCount === 0;
@@ -288,30 +444,79 @@ export function Player({ anime, episode, input: given }: Props) {
       clearTimeout(first);
       clearTimeout(second);
     };
-  }, [playing, stream, convert]);
+  }, [playing, stream, convert, anime]);
   useEffect(() => () => clearTimeout(toastTimer.current), []);
 
-  // Open the stream through the core.
+  // Open the stream through the core. If no source was passed (anime direct play), resolve the first server automatically.
   useEffect(() => {
     let live = true;
     setError(null);
     setStream(null);
-    api.openStream(anime.id, episode, input).then(
-      (h) => {
-        if (!live) return void api.closeStream(h.stream_id);
-        handle.current = h;
-        timing.current.stream = performance.now();
-        setStream(h);
-      },
-      (e) => live && setError(toCoreError(e)),
-    );
+    activeInput.current = input;
+    (async () => {
+      const tried = new Set<string>();
+      const tryOpen = async (src: string) => {
+        tried.add(src);
+        activeInput.current = src;
+        return api.openStream(anime.id, episode, src);
+      };
+
+      let lastErr: unknown = null;
+      let h: StreamHandle | null = null;
+      const autoKey = `${anime.id}:${episode}`;
+      if (isCinema(anime)) {
+        if (!input || autoState.key !== autoKey) {
+          autoState.key = autoKey;
+          autoState.failed = new Set();
+          autoState.manual = false;
+        }
+      }
+      if (input) {
+        try {
+          h = await tryOpen(input);
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+      if (!h && live) {
+        const list = await api.releases(anime, episode);
+        if (!live) return;
+        setMirrorList(list);
+        const ordered = isCinema(anime) ? autoOrder(list).filter((c) => !autoState.failed.has(c.magnet)) : list;
+        const candidates = ordered.filter((c) => !tried.has(c.magnet)).slice(0, isCinema(anime) ? 8 : 6);
+        if (candidates.length === 0 && !lastErr) {
+          setError({ kind: "NotFound", message: "No stream found for this episode yet" });
+          return;
+        }
+        for (const c of candidates) {
+          if (!live) return;
+          try {
+            h = await tryOpen(c.magnet);
+            break;
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+      }
+      if (!live) {
+        if (h) void api.closeStream(h.stream_id);
+        return;
+      }
+      if (!h) {
+        setError(toCoreError(lastErr ?? { kind: "NotFound", message: "No working stream found" }));
+        return;
+      }
+      handle.current = h;
+      timing.current.stream = performance.now();
+      setStream(h);
+    })().catch((e) => live && setError(toCoreError(e)));
     if (!isCinema(anime)) api.nextEpisode(episode, anime.episodes).then((n) => live && setNextEp(n), () => {});
     return () => {
       live = false;
       if (handle.current) void api.closeStream(handle.current.stream_id);
       handle.current = null;
     };
-  }, [anime.id, anime.episodes, episode, input, attempt]);
+  }, [anime, episode, input, attempt]);
 
   // Subtitles inside the mkv are read by the core. They are added to the video as the scan finds them.
   useEffect(() => {
@@ -407,7 +612,7 @@ export function Player({ anime, episode, input: given }: Props) {
       el?.removeEventListener("seeked", refocus);
       el?.removeEventListener("loadedmetadata", refocus);
     };
-  }, [stream]);
+  }, [stream, anime]);
 
   // In picture-in-picture the page overlay stays behind, so the browser draws the track itself inside the small window.
   const [inPip, setInPip] = useState(false);
@@ -545,6 +750,7 @@ export function Player({ anime, episode, input: given }: Props) {
     if (!gain.current) {
       if (b === 0) return;
       const ctx = new AudioContext();
+      audioCtx.current = ctx;
       gain.current = ctx.createGain();
       ctx.createMediaElementSource(v).connect(gain.current).connect(ctx.destination);
     }
@@ -600,7 +806,14 @@ export function Player({ anime, episode, input: given }: Props) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.metaKey || e.ctrlKey) return;
+      if (lockedRef.current) return;
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLSelectElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.metaKey ||
+        e.ctrlKey
+      ) return;
       const vol = (d: number) => setVolume(Math.max(0, Math.min(1, (video.current?.volume ?? 1) + d)));
       const actions: Record<string, () => void> = {
         " ": toggle, k: toggle, ArrowLeft: () => seekBy(-10), ArrowRight: () => seekBy(10),
@@ -623,7 +836,6 @@ export function Player({ anime, episode, input: given }: Props) {
   const openMenu = (m: Exclude<Menu, null>) => {
     setSub(null);
     setMenu((cur) => (cur === m ? null : m));
-    if (m === "settings" || m === "more") setMirrorList(null);
   };
 
   // The mirror list is fetched in the background so the menu opens with it ready.
@@ -638,12 +850,51 @@ export function Player({ anime, episode, input: given }: Props) {
     if (!mirrorList) api.releases(anime, episode).then(setMirrorList, () => setMirrorList([]));
   };
 
+  // Some releases carry the right name on the wrong video. The real length of the file is checked against the
+  // film's listed running time and a warning is shown when it is far off.
+  const expectedMin = useRef<Promise<number | null>>(Promise.resolve(null));
+  useEffect(() => {
+    if (!isCinema(anime)) return;
+    expectedMin.current = api.details(anime.id).then((d) => d.episode_list.find((e) => e.number === episode)?.duration_min ?? null, () => null);
+  }, [anime, episode]);
+  const lengthChecked = useRef("");
+  // Set when the file's length does not match the movie: the viewer is offered another file, never switched on their own.
+  const [wrongFile, setWrongFile] = useState(false);
+  useEffect(() => setWrongFile(false), [anime.id, episode, stream?.stream_id]);
+  const verifyLength = (v: HTMLVideoElement) => {
+    if (!isCinema(anime) || !isFinite(v.duration) || v.duration < 120) return;
+    const src = activeInput.current;
+    if (lengthChecked.current === src) return;
+    lengthChecked.current = src ?? "";
+    void expectedMin.current.then((exp) => {
+      if (!exp || !video.current || activeInput.current !== src) return;
+      const actual = v.duration / 60;
+      if (Math.abs(actual - exp) / exp <= (anime.format === "MOVIE" ? 0.15 : 0.4)) return;
+      setWrongFile(true);
+    });
+  };
+
   const onLoaded = () => {
     const v = video.current;
     if (!v || !handle.current) return;
     timing.current.loaded = performance.now();
-    if (input) saveMirror(anime.id, episode, input);
+    verifyLength(v);
+    if (activeInput.current && !isCinema(anime)) saveMirror(anime.id, episode, activeInput.current);
     setDuration(v.duration);
+    if (v.videoWidth > 0 || v.videoHeight > 0) {
+      const w = v.videoWidth;
+      const h = v.videoHeight;
+      const decoded =
+        w >= 3200 || h >= 2000 ? "2160p" :
+        w >= 2400 || h >= 1400 ? "1440p" :
+        w >= 1800 || h >= 1000 ? "1080p" :
+        w >= 1200 || h >= 700 ? "720p" :
+        w >= 800 || h >= 480 ? "480p" :
+        h > 0 ? `${h}p` : null;
+      if (decoded) {
+        setHlsLevels((prev) => prev.length === 1 && prev[0].label.startsWith("Level ") ? [{ ...prev[0], label: decoded }] : prev);
+      }
+    }
     v.volume = prefs.volume;
     v.playbackRate = speed;
     // Subtitles are chosen whether the sound is played directly or converted.
@@ -660,8 +911,22 @@ export function Player({ anime, episode, input: given }: Props) {
     void v.play().catch(() => {});
   };
 
+  const syncBuffered = (v: HTMLVideoElement | null) => {
+    if (!v || !v.buffered.length) return setBuffered(0);
+    const now = v.currentTime;
+    let end = 0;
+    for (let i = 0; i < v.buffered.length; i++) {
+      if (v.buffered.start(i) <= now + 0.5 && v.buffered.end(i) >= end) {
+        end = v.buffered.end(i);
+      }
+    }
+    if (end === 0) end = v.buffered.end(v.buffered.length - 1);
+    setBuffered(end);
+  };
+
   const onTime = (t: number) => {
     setTime(t);
+    syncBuffered(video.current);
     if (!duration) return;
     if (duration > 30 && t >= duration - 0.5) finish();
     const { intro, outro } = skip;
@@ -684,7 +949,7 @@ export function Player({ anime, episode, input: given }: Props) {
     save();
     void api.finishEpisode(anime.id, episode).catch(() => {});
     if (prefs.autoNext && nextEp !== null) {
-      say(`Next: episode ${nextEp}`);
+      say(`Next: ${episodeName(anime, nextEp)}`);
       void playEpisode(nextEp);
     }
   };
@@ -731,7 +996,7 @@ export function Player({ anime, episode, input: given }: Props) {
     );
   }
 
-  const fade = `transition-opacity duration-controls ease-snap ${showControls || menu || !duration ? "opacity-100" : "pointer-events-none opacity-0"}`;
+  const fade = `transition-opacity duration-controls ease-snap ${!locked && (showControls || menu || !duration) ? "opacity-100" : "pointer-events-none opacity-0"}`;
   const v = video.current;
   const volume = prefs.volume;
   const inIntro = !!skip.intro && time >= skip.intro.start && time < skip.intro.end - 1;
@@ -758,10 +1023,41 @@ export function Player({ anime, episode, input: given }: Props) {
           : null;
   const audio = audioTracks();
   const subTracks = tracks();
+  const isHls = !isCinema(anime) || !!stream?.url.includes(".m3u8");
+  const directCandidates = (mirrorList ?? []).filter((c) => !c.magnet.startsWith("magnet:"));
+  const isDirectHttp = isCinema(anime) && !isHls && ((!!activeInput.current && !activeInput.current.startsWith("magnet:")) || directCandidates.length > 0);
   const quality = (() => {
-    const found = (mirrorList ?? []).find((c) => c.magnet === input);
+    if (isHls) {
+      if (hlsLevel === -1) {
+        const active = hlsLevels.find((l) => l.index === activeHlsLevel)?.label;
+        return active ? `Auto (${active})` : "Auto";
+      }
+      return hlsLevels.find((l) => l.index === hlsLevel)?.label ?? "Auto";
+    }
+    const found = (mirrorList ?? []).find((c) => c.magnet === activeInput.current);
     return found?.quality ?? "Auto";
   })();
+  const subRelease = (mirrorList ?? []).find((c) => c.subtitles.includes("Sub"));
+  const dubRelease = (mirrorList ?? []).find((c) => c.subtitles.includes("Dub"));
+  const activeRelease = (mirrorList ?? []).find((c) => c.magnet === activeInput.current);
+  const audioMode: "Sub" | "Dub" = activeRelease?.subtitles.includes("Dub") ? "Dub" : "Sub";
+  const switchAudioMode = (mode: "Sub" | "Dub") => {
+    const target = mode === "Dub" ? dubRelease : subRelease;
+    if (!target || target.magnet === activeInput.current) return;
+    save();
+    nav.replace({ name: "player", anime, episode, input: target.magnet });
+  };
+  const pickQuality = (idx: number) => {
+    hlsLevelRef.current = idx;
+    setHlsLevel(idx);
+    const hls = hlsRef.current;
+    if (!hls) return;
+    hls.autoLevelCapping = -1;
+    // Setting currentLevel flushes already-buffered segments of other qualities; loadLevel + nextLevel lock ABR.
+    hls.currentLevel = idx;
+    hls.nextLevel = idx;
+    hls.loadLevel = idx;
+  };
 
   return (
     <div
@@ -773,12 +1069,14 @@ export function Player({ anime, episode, input: given }: Props) {
       {stream && (
         <video
           ref={video}
-          src={stream.url}
+          src={stream.url.includes(".m3u8") ? undefined : stream.url}
           crossOrigin="anonymous"
           className="absolute inset-0 h-full w-full bg-black"
           style={{ objectFit: prefs.fit === "fill" ? "fill" : prefs.fit }}
           onClick={(e) => { e.stopPropagation(); if (menu) setMenu(null); else toggle(); }}
-          onLoadedMetadata={onLoaded}
+          onLoadedMetadata={(e) => { syncBuffered(e.currentTarget); onLoaded(); }}
+          onDurationChange={(e) => verifyLength(e.currentTarget)}
+          onProgress={(e) => syncBuffered(e.currentTarget)}
           onTimeUpdate={(e) => onTime(e.currentTarget.currentTime)}
           onPlay={() => { setPlaying(true); wake(); }}
           onPause={() => { setPlaying(false); setShowControls(true); save(); }}
@@ -793,7 +1091,24 @@ export function Player({ anime, episode, input: given }: Props) {
         <button onClick={(e) => { e.stopPropagation(); leave(); }} aria-label="Back" className="flex h-11 w-11 items-center justify-center transition duration-fast ease-snap hover:opacity-85 active:scale-[0.97]">
           <Icon name="back" size={26} />
         </button>
+        <div className="flex-1" />
+        <button onClick={(e) => { e.stopPropagation(); setLocked(true); setMenu(null); }} aria-label="Lock controls" title="Lock controls" className="flex h-11 w-11 items-center justify-center transition duration-fast ease-snap hover:opacity-85 active:scale-[0.97]">
+          <Icon name="unlock" size={24} />
+        </button>
       </div>
+
+      {locked && (
+        <div className="absolute inset-0 z-50" onMouseMove={wake} onClick={wake}>
+          <button
+            onClick={(e) => { e.stopPropagation(); setLocked(false); wake(); }}
+            aria-label="Unlock controls"
+            title="Unlock controls"
+            className={`absolute right-8 top-6 flex h-11 w-11 items-center justify-center rounded-full bg-scrim/70 transition-opacity duration-controls ease-snap ${showControls ? "opacity-100" : "pointer-events-none opacity-0"}`}
+          >
+            <Icon name="lock" size={24} />
+          </button>
+        </div>
+      )}
 
       {(!stream || !duration) && <LogoLoader label={stream ? "Loading video" : "Connecting"} step={stream ? 1 : 0} title={anime.title} subtitle={episodeName(anime, episode)} image={anime.banner_url ?? anime.cover_url} percent={ready} onCancel={leave} />}
 
@@ -820,6 +1135,31 @@ export function Player({ anime, episode, input: given }: Props) {
       {lines.some((l) => l.top) && (
         <div className="pointer-events-none absolute inset-x-0 top-20 flex flex-col items-center gap-1 px-16">
           <SubLines lines={lines.filter((l) => l.top)} size={prefs.subSize} look={prefs.subStyle} />
+        </div>
+      )}
+
+      {wrongFile && (
+        <div className="absolute left-1/2 top-24 flex -translate-x-1/2 items-center gap-4 rounded-m bg-scrim/85 px-5 py-3 text-body" role="alert">
+          <span>This looks like a different video than the one you picked.</span>
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              const cur = activeInput.current;
+              if (cur) autoState.failed.add(cur);
+              const list = mirrorRef.current ?? [];
+              const quality = list.find((c) => c.magnet === cur)?.quality;
+              const pool = autoOrder(list).filter((c) => !autoState.failed.has(c.magnet));
+              const next = pool.find((c) => c.quality === quality) ?? pool[0];
+              setWrongFile(false);
+              if (!next) return say("No other file to try");
+              autoState.manual = true;
+              nav.replace({ name: "player", anime, episode, input: next.magnet });
+            }}
+            className="h-9 rounded-s bg-accent px-4 text-body font-semibold transition duration-fast ease-snap hover:opacity-90 active:scale-[0.97]"
+          >
+            Try another file
+          </button>
+          <button onClick={(e) => { e.stopPropagation(); setWrongFile(false); }} className="text-text-muted transition hover:text-text">Keep watching</button>
         </div>
       )}
 
@@ -855,7 +1195,8 @@ export function Player({ anime, episode, input: given }: Props) {
             <div className="flex h-[5px] w-full gap-[3px]">
               {parts.map((part) => (
                 <div key={part.start} className="relative h-full overflow-hidden rounded-bar bg-track-player" style={{ flex: `${part.end - part.start} 0 0` }}>
-                  <div className="h-full bg-accent" style={{ width: `${Math.max(0, Math.min(1, (time - part.start) / (part.end - part.start))) * 100}%` }} />
+                  <div className="absolute inset-y-0 left-0 bg-white/60 transition-[width] duration-150" style={{ width: `${Math.max(0, Math.min(1, (buffered - part.start) / (part.end - part.start))) * 100}%` }} />
+                  <div className="relative h-full bg-accent" style={{ width: `${Math.max(0, Math.min(1, (time - part.start) / (part.end - part.start))) * 100}%` }} />
                 </div>
               ))}
             </div>
@@ -915,10 +1256,19 @@ export function Player({ anime, episode, input: given }: Props) {
               {menu === "audio" && (
                 <Popover width={300}>
                   <PopoverTitle>Audio Track</PopoverTitle>
-                  {audio.length === 0 ? (
+                  {fileAudioTracks.length > 0 ? (
+                    englishOnly(fileAudioTracks).map((t) => (
+                      <Row
+                        key={t.index}
+                        label={t.label}
+                        checked={t.index === audioIdx}
+                        onClick={() => void pickAudioTrack(t.index, t.label)}
+                      />
+                    ))
+                  ) : audio.length === 0 ? (
                     <Row label="Original audio" checked />
                   ) : (
-                    audio.map((t, i) => (
+                    audio.map((t, i) => ({ t, i })).filter(({ t }) => englishOnly(audio).includes(t)).map(({ t, i }) => (
                       <Row
                         key={i}
                         label={t.label || t.language || `Track ${i + 1}`}
@@ -951,9 +1301,23 @@ export function Player({ anime, episode, input: given }: Props) {
                         items={[{ id: "contain", label: "Contain" }, { id: "cover", label: "Cover" }, { id: "fill", label: "Fill" }]}
                       />
                       <div className="my-1 border-t border-divider" />
-                      <Row icon="browse" label="Mirror" value={quality} more onClick={openMirrors} />
+                      {isHls || isDirectHttp ? (
+                        <>
+                          <Row icon="browse" label="Quality" value={quality} more onClick={() => setSub("quality")} />
+                          {isHls && subRelease && dubRelease && (
+                            <Choice<"Sub" | "Dub">
+                              label="Language"
+                              value={audioMode}
+                              onChange={switchAudioMode}
+                              items={[{ id: "Sub", label: "Sub" }, { id: "Dub", label: "Dub" }]}
+                            />
+                          )}
+                        </>
+                      ) : (
+                        <Row icon="browse" label="Mirror" value={quality} more onClick={openMirrors} />
+                      )}
                       <Row icon="play" label="Speed" value={speed === 1 ? "Normal" : `${speed}x`} more onClick={() => setSub("speed")} />
-                      <Row icon="play" label="Sound sync" value={delayMs === 0 ? "Default" : `${delayMs > 0 ? "+" : ""}${delayMs} ms`} more onClick={() => setSub("sync")} />
+                      {!isCinema(anime) && !isHls && <Row icon="play" label="Sound sync" value={delayMs === 0 ? "Default" : `${delayMs > 0 ? "+" : ""}${delayMs} ms`} more onClick={() => setSub("sync")} />}
                       <Row icon="subtitles" label="Subtitles" value={subTracks.length === 0 ? "None" : subsOn ? "On" : "Off"} more onClick={() => setSub("subs")} />
                       <div className="my-1 border-t border-divider" />
                       <Switch label="Auto next episode" on={prefs.autoNext} onChange={(autoNext) => setPrefs({ autoNext })} />
@@ -1007,28 +1371,83 @@ export function Player({ anime, episode, input: given }: Props) {
                         onChange={(subStyle) => setPrefs({ subStyle })}
                         items={[{ id: "outline", label: "Outline" }, { id: "box", label: "Box" }]}
                       />
-                      {isCinema(anime) && (
+                    </>
+                  )}
+                  {sub === "quality" && (
+                    <>
+                      <PopoverTitle onBack={() => setSub(null)}>Quality</PopoverTitle>
+                      {isHls ? (
                         <>
-                          <div className="my-1 border-t border-divider" />
-                          <p className="px-4 pt-2 text-caption text-text-muted">Subtitles late? Make them earlier. Early? Make them later.</p>
-                          <div className="flex items-center justify-between gap-1.5 px-4 py-2">
-                            <Button variant="secondary" className="h-10 px-3" onClick={() => nudgeSubs(-1000)}>-1 s</Button>
-                            <Button variant="secondary" className="h-10 px-3" onClick={() => nudgeSubs(-100)}>-0.1</Button>
-                            <span className="min-w-[64px] text-center tabular-nums">{subShiftMs > 0 ? "+" : ""}{(subShiftMs / 1000).toFixed(1)} s</span>
-                            <Button variant="secondary" className="h-10 px-3" onClick={() => nudgeSubs(100)}>+0.1</Button>
-                            <Button variant="secondary" className="h-10 px-3" onClick={() => nudgeSubs(1000)}>+1 s</Button>
-                          </div>
-                          <Row label="Reset subtitle timing" onClick={() => nudgeSubs(-subShift.current)} />
+                          <Row
+                            label="Auto"
+                            value={hlsLevel === -1 ? hlsLevels.find((l) => l.index === activeHlsLevel)?.label : undefined}
+                            checked={hlsLevel === -1}
+                            onClick={() => pickQuality(-1)}
+                          />
+                          {hlsLevels.map((lv) => (
+                            <Row
+                              key={lv.index}
+                              label={lv.label}
+                              checked={hlsLevel === lv.index}
+                              onClick={() => pickQuality(lv.index)}
+                            />
+                          ))}
+                          {hlsLevels.length === 0 && <p className="px-4 py-2 text-caption text-text-muted">Only one quality is available for this stream</p>}
+                        </>
+                      ) : (
+                        <>
+                          {isCinema(anime) && (
+                            <Row
+                              label="Auto"
+                              value={isAuto(anime, episode) ? quality : undefined}
+                              checked={isAuto(anime, episode)}
+                              onClick={() => {
+                                save();
+                                autoState.failed = new Set();
+                                autoState.manual = false;
+                                nav.replace({ name: "player", anime, episode, input: "" });
+                              }}
+                            />
+                          )}
+                          {directCandidates.filter((c) => c.quality !== "Auto").filter((c, i, all) => all.findIndex((o) => (o.quality || o.label) === (c.quality || c.label)) === i).map((c) => (
+                            <Row
+                              key={c.magnet}
+                              label={c.quality || c.label}
+                              checked={!isAuto(anime, episode) && (c.quality || c.label) === (activeRelease?.quality || activeRelease?.label)}
+                              onClick={() => {
+                                autoState.manual = true;
+                                save();
+                                nav.replace({ name: "player", anime, episode, input: c.magnet });
+                              }}
+                            />
+                          ))}
+                          {directCandidates.length === 0 && <p className="px-4 py-2 text-caption text-text-muted">Only one quality is available for this stream</p>}
                         </>
                       )}
                     </>
                   )}
                   {sub === "mirror" && (
                     <>
-                      <PopoverTitle onBack={() => setSub(null)}>Mirror</PopoverTitle>
-                      <div className="px-4 pb-2"><CodecSelect list={mirrorList ?? []} codec={codec} onChange={setCodec} /></div>
+                      <PopoverTitle onBack={() => setSub(null)}>{isHls ? "Server" : "Mirror"}</PopoverTitle>
+                      {!isHls && <div className="px-4 pb-2"><CodecSelect list={mirrorList ?? []} codec={codec} onChange={setCodec} /></div>}
                       {mirrorList === null ? (
                         <p className="px-4 py-3 text-text-muted">Loading</p>
+                      ) : isHls ? (
+                        mirrorList.length === 0 ? (
+                          <p className="px-4 py-3 text-text-muted">No other servers</p>
+                        ) : (
+                          mirrorList.map((release) => (
+                            <Row
+                              key={release.magnet}
+                              label={release.label}
+                              checked={release.magnet === activeInput.current}
+                              onClick={() => {
+                                save();
+                                { autoState.manual = true; nav.replace({ name: "player", anime, episode, input: release.magnet }); }
+                              }}
+                            />
+                          ))
+                        )
                       ) : byCodec(mirrorList, codec).length === 0 ? (
                         <p className="px-4 py-3 text-text-muted">No other mirrors</p>
                       ) : (
@@ -1036,10 +1455,10 @@ export function Player({ anime, episode, input: given }: Props) {
                           <Row
                             key={release.magnet}
                             label={`${release.quality} · Mirror ${mirror}`}
-                            checked={release.magnet === input}
+                            checked={release.magnet === activeInput.current}
                             onClick={() => {
                               save();
-                              nav.replace({ name: "player", anime, episode, input: release.magnet });
+                              { autoState.manual = true; nav.replace({ name: "player", anime, episode, input: release.magnet }); }
                             }}
                           />
                         ))

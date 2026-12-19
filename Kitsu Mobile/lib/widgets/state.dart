@@ -33,8 +33,8 @@ class ErrorView extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Icon(Icons.cloud_off_rounded, size: 36, color: muted),
-              const SizedBox(height: 12),
+              Image.asset('assets/mascot/sad.png', height: 120),
+              const SizedBox(height: 14),
               Text(friendly(error), textAlign: TextAlign.center, style: const TextStyle(color: muted, fontSize: 15, height: 1.4)),
               if (onRetry != null) ...[
                 const SizedBox(height: 16),

@@ -4,6 +4,8 @@
 use crate::error::{CoreError, ErrorKind, Result};
 use crate::subtitles::Cue;
 use serde_json::Value;
+use std::net::IpAddr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const BASE: &str = "https://opensubtitles-v3.strem.io/subtitles";
@@ -23,8 +25,34 @@ pub struct Listing {
 /// when its timing is off.
 pub const PER_LANGUAGE: usize = 4;
 
-fn client() -> reqwest::Client {
-    reqwest::Client::builder().timeout(Duration::from_secs(20)).build().expect("http client")
+fn client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .expect("http client")
+    })
+}
+
+fn is_safe_subtitle_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else { return false };
+    if !matches!(url.scheme(), "https" | "http") {
+        return false;
+    }
+    let Some(host) = url.host_str() else { return false };
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".local") {
+        return false;
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()),
+            IpAddr::V6(v6) => !(v6.is_loopback() || v6.is_unspecified() || v6.is_unique_local() || v6.is_unicast_link_local()),
+        };
+    }
+    true
 }
 
 fn net(e: reqwest::Error) -> CoreError {
@@ -34,13 +62,21 @@ fn net(e: reqwest::Error) -> CoreError {
 /// The subtitles on offer for a movie (`season == 0`) or one episode of a show. `release` is the name of the
 /// video being played, used to put the files made for that same release first.
 pub async fn list(imdb: &str, season: u32, episode: u32, release: Option<&str>) -> Result<Vec<Listing>> {
-    let url = if season == 0 { format!("{BASE}/movie/{imdb}.json") } else { format!("{BASE}/series/{imdb}:{season}:{episode}.json") };
-    let json: Value = client().get(url).send().await.map_err(net)?.json().await.map_err(net)?;
+    list_at(BASE, imdb, season, episode, release, Duration::from_secs(20)).await
+}
+
+/// The same lookup against any Stremio addon's `/subtitles` route, such as the movie addon the app streams from.
+pub async fn list_at(base: &str, imdb: &str, season: u32, episode: u32, release: Option<&str>, wait: Duration) -> Result<Vec<Listing>> {
+    let url = if season == 0 { format!("{base}/movie/{imdb}.json") } else { format!("{base}/series/{imdb}:{season}:{episode}.json") };
+    let json: Value = client().get(url).timeout(wait).send().await.map_err(net)?.json().await.map_err(net)?;
     Ok(pick_best(&json, release))
 }
 
 /// Downloads one subtitle file and reads its cues.
 pub async fn fetch(url: &str) -> Result<Vec<Cue>> {
+    if !is_safe_subtitle_url(url) {
+        return Err(CoreError::new(ErrorKind::Invalid, "Subtitle URL is not allowed"));
+    }
     let text = client().get(url).send().await.map_err(net)?.text().await.map_err(net)?;
     let mut seen = std::collections::HashSet::new();
     // Some files repeat a line at the same time. It would show twice, so only the first is kept.

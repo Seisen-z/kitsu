@@ -36,13 +36,16 @@ fn parse(json: &Value) -> Vec<Chapter> {
 
 /// Skip times from the chapters of the video at `url`. Empty when the file has none or ffprobe is missing.
 pub async fn from_file(url: &str) -> SkipTimes {
-    let out = crate::server::transcode::command("ffprobe")
-        .args(["-v", "error", "-show_chapters", "-of", "json", url])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .await;
-    out.ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()).map(|j| skip_from(&parse(&j))).unwrap_or_default()
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::server::transcode::command("ffprobe")
+            .args(["-v", "error", "-show_chapters", "-of", "json", url])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await;
+    out.ok().and_then(|r| r.ok()).and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok()).map(|j| skip_from(&parse(&j))).unwrap_or_default()
 }
 
 #[cfg(test)]

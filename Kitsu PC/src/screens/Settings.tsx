@@ -5,7 +5,6 @@ import { ALERTS_BLOCKED, allowAlerts, testAlert } from "../alerts";
 import { api, toCoreError } from "../api";
 import { CODEC_LABEL, CODECS, useCodec, type Codec } from "../codec";
 import { Button, ErrorLine, Segmented } from "../components/ui";
-import { sizeLabel } from "../lib";
 import type { CoreError } from "../types";
 import { UpdateButton, updateLabel, useAppVersion, useUpdateState } from "../updates";
 import { usePlayerPrefs, type Fit, type SubSize, type SubStyle } from "./playerPrefs";
@@ -56,14 +55,12 @@ export function Settings() {
   const [prefs, setPrefs] = usePlayerPrefs();
   const [codec, setCodec] = useCodec();
   const [language, setLanguage] = useState("en");
-  const [autoClear, setAutoClear] = useState(false);
   const [alerts, setAlerts] = useState(false);
   const [startup, setStartup] = useState(false);
   const [startMinimized, setStartMinimized] = useState(false);
   const [closeToTray, setCloseToTray] = useState(false);
   const [autoUpdate, setAutoUpdate] = useState(true);
   const [discord, setDiscord] = useState(true);
-  const [used, setUsed] = useState<number | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<CoreError | null>(null);
 
@@ -71,12 +68,10 @@ export function Settings() {
     api.getSetting("subtitle_language").then((v) => v && setLanguage(v), () => {});
     api.getSetting("discord_presence").then((v) => setDiscord(v !== "off"), () => {});
     api.getSetting("notify_episodes").then((v) => setAlerts(v === "on"), () => {});
-    api.getSetting("auto_clear").then((v) => setAutoClear(v === "on"), () => {});
     isEnabled().then(setStartup, () => {});
     api.getSetting("start_minimized").then((v) => setStartMinimized(v === "on"), () => {});
     api.getSetting("close_to_tray").then((v) => setCloseToTray(v === "on"), () => {});
     api.getSetting("auto_update").then((v) => setAutoUpdate(v !== "off"), () => {});
-    api.storageBytes().then(setUsed, () => setUsed(null));
   }, []);
 
   const run = async (job: () => Promise<string | null>) => {
@@ -88,12 +83,6 @@ export function Settings() {
       setError(toCoreError(e));
     }
   };
-
-  const clear = () =>
-    run(async () => {
-      setUsed(await api.clearStorage());
-      return "Saved videos removed";
-    });
 
   const exportFile = () =>
     run(async () => {
@@ -210,25 +199,6 @@ export function Settings() {
         </Row>
         <Row title="Style">
           <Segmented<SubStyle> label="Subtitle style" items={[{ id: "outline", label: "Outline" }, { id: "box", label: "Box" }]} value={prefs.subStyle} onChange={(subStyle) => setPrefs({ subStyle })} />
-        </Row>
-      </Section>
-
-      <Section title="Storage">
-        <Row title="Saved videos" hint={used === null ? "Checking" : used === 0 ? "Nothing is stored." : `${sizeLabel(used)} on this PC.`}>
-          <Button variant="secondary" onClick={clear}>Clear</Button>
-        </Row>
-        <Row title="Delete after watching" hint="Frees space when you leave a video. Off by default, so a video you watched again starts at once.">
-          <Toggle
-            label="Delete after watching"
-            on={autoClear}
-            onChange={(v) =>
-              void run(async () => {
-                await api.setSetting("auto_clear", v ? "on" : "off");
-                setAutoClear(v);
-                return null;
-              })
-            }
-          />
         </Row>
       </Section>
 

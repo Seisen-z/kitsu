@@ -21,3 +21,8 @@ referenceui/
 
 # Design prototype, kept local
 KitsuUI.html
+
+# Android release signing
+android/key.properties
+*.jks
+.kitsu-signing/

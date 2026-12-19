@@ -5,14 +5,11 @@ import { api, toCoreError } from "../api";
 import { EpisodeCard, EpisodeGrid } from "../components/EpisodeCard";
 import { PosterCard, PosterGrid } from "../components/PosterCard";
 import { savedMirror } from "../mirror";
-import { Sheet } from "../components/Sheet";
 import { Tabs } from "../components/Tabs";
 import { Icon } from "../components/Icon";
-import { ReleaseRow } from "../components/ReleaseRow";
 import { Button, Chip, Empty, Segmented, ErrorLine, Grain, Skeleton } from "../components/ui";
-import { byCodec, CodecSelect, useCodec } from "../codec";
 import { useAsync } from "../hooks";
-import { mirrors, airingLabel, countdown, episodeName, isCinema, dateLabel, formatLabel, fraction, heroGradient, posterGradient, titleCase } from "../lib";
+import { airingLabel, countdown, episodeName, isCinema, dateLabel, formatLabel, fraction, heroGradient, posterGradient, titleCase } from "../lib";
 import { useNav } from "../nav";
 import { STATUSES, type AnimeDetails, type CoreError, type Progress, type WatchStatus } from "../types";
 
@@ -70,39 +67,6 @@ function ListMenu({ details }: { details: AnimeDetails }) {
   );
 }
 
-function Releases({ details, episode }: { details: AnimeDetails; episode: number }) {
-  const nav = useNav();
-  const releases = useAsync(() => api.releases(details.summary, episode), [details.summary.id, episode]);
-  const [codec, setCodec] = useCodec();
-  const shown = byCodec(releases.data ?? [], codec);
-
-  const play = (input: string) => nav.go({ name: "player", anime: details.summary, episode, input: input.trim() });
-
-  return (
-    <section>
-      <div className="mb-3 flex items-center justify-between gap-3">
-        <span className="text-caption text-text-muted">From the Kitsu provider</span>
-        <CodecSelect list={releases.data ?? []} codec={codec} onChange={setCodec} />
-      </div>
-      <div className="flex flex-col gap-2.5">
-        {releases.error ? (
-          <ErrorLine error={releases.error} retry={releases.retry} />
-        ) : releases.loading && !releases.data ? (
-          <Skeleton className="h-16" />
-        ) : releases.data && shown.length === 0 ? (
-          <Empty>{releases.data.length > 0 ? `No ${codec} releases. Try the other format` : "No releases found"}</Empty>
-        ) : (
-          mirrors(shown).map(({ release, mirror }, i) => (
-            <ReleaseRow key={release.magnet} quality={release.quality} mirror={mirror} size={release.size_bytes} subtitles={release.subtitles} selected={i === 0} onPick={() => play(release.magnet)} />
-          ))
-        )}
-      </div>
-
-
-    </section>
-  );
-}
-
 function InfoRow({ label, value }: { label: string; value: ReactNode }) {
   if (!value) return null;
   return (
@@ -140,13 +104,11 @@ export function Details({ id, episode }: { id: number; episode?: number }) {
   const progress = useAsync(() => api.episodeProgress(id), [id]);
   // Every season of the show, found by following its prequels and sequels.
   const showSeasons = useAsync(() => api.seasons(id), [id]);
-  const [picked, setPicked] = useState<number | null>(episode ?? null);
-  const [sheet, setSheet] = useState(episode !== undefined);
   const [tab, setTab] = useState<Tab>("Episodes");
   const [more, setMore] = useState(false);
 
   const d = details.data;
-  const selected = useMemo(() => picked ?? (d ? nextToWatch(d, progress.data ?? []) : 1), [picked, d, progress.data]);
+  const selected = useMemo(() => episode ?? (d ? nextToWatch(d, progress.data ?? []) : 1), [episode, d, progress.data]);
   const byEpisode = useMemo(() => new Map((progress.data ?? []).map((p) => [p.episode, p])), [progress.data]);
 
   // TV series from the movie catalog are grouped by season.
@@ -168,11 +130,13 @@ export function Details({ id, episode }: { id: number; episode?: number }) {
 
   const s = d?.summary;
   const choose = (n: number) => {
-    // An episode watched before opens straight on the mirror used then.
-    const saved = s ? savedMirror(s.id, n) : "";
-    if (s && saved) return nav.go({ name: "player", anime: s, episode: n, input: saved });
-    setPicked(n);
-    setSheet(true);
+    if (!s) return;
+    if (isCinema(s)) {
+      // Cinema HTTP/HLS URLs are signed/time-limited, so always resolve fresh (LooStream -> Flixer fallback).
+      return nav.go({ name: "player", anime: s, episode: n, input: "" });
+    }
+    const saved = savedMirror(s.id, n);
+    nav.go({ name: "player", anime: s, episode: n, input: saved.startsWith("magnet:") ? "" : saved });
   };
   const tabs: Tab[] = d
     ? (["Episodes", d.relations.length ? "Relations" : null, d.recommendations.length ? "Recommendations" : null].filter(Boolean) as Tab[])
@@ -338,12 +302,6 @@ export function Details({ id, episode }: { id: number; episode?: number }) {
           </div>
         </div>
       </div>
-
-      {sheet && d && (
-        <Sheet title={episodeName(d.summary, selected)} onClose={() => setSheet(false)}>
-          <Releases details={d} episode={selected} />
-        </Sheet>
-      )}
     </div>
   );
 }

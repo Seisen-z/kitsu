@@ -84,7 +84,7 @@ export function Search({ initialQuery = "" }: { initialQuery?: string }) {
             value={filters.year ?? ""}
             onChange={(e) => {
               const n = parseInt(e.target.value, 10);
-              set("year", Number.isNaN(n) ? null : n);
+              set("year", Number.isFinite(n) && n > 0 ? n : null);
             }}
             className={`${FIELD} w-24 placeholder:text-text-muted`}
           />

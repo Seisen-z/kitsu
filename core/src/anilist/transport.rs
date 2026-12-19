@@ -16,7 +16,12 @@ pub struct HttpTransport {
 
 impl HttpTransport {
     pub fn new() -> Self {
-        Self { client: reqwest::Client::new() }
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .expect("http client");
+        Self { client }
     }
 }
 

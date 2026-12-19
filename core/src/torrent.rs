@@ -13,6 +13,7 @@ use tokio::io::AsyncSeekExt;
 /// How long to wait for a magnet to find peers and send its file list.
 /// Public trackers added to every magnet (anime, movies and shows), so more peers are found quickly.
 /// One per line in `trackers.txt`.
+#[allow(dead_code)]
 fn extra_trackers() -> Vec<String> {
     include_str!("trackers.txt").lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
 }
@@ -128,12 +129,25 @@ impl TorrentEngine {
             return Err(CoreError::new(ErrorKind::NotFound, if wanted_episode(magnet).is_some() { "This pack does not have that episode. Try another mirror" } else { "This source has no video" }));
         };
         // The file list can only be changed once the torrent has finished checking files on disk.
-        tokio::time::timeout(METADATA_TIMEOUT, handle.wait_until_initialized())
-            .await
-            .map_err(|_| network("This source took too long to start. Try another one"))?
-            .map_err(|e| network(format!("Could not start this source: {e}")))?;
+        let init = tokio::time::timeout(METADATA_TIMEOUT, handle.wait_until_initialized()).await;
+        match init {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if !already {
+                    self.remove(handle.id()).await;
+                }
+                return Err(network(format!("Could not start this source: {e}")));
+            }
+            Err(_) => {
+                if !already {
+                    self.remove(handle.id()).await;
+                }
+                return Err(network("This source took too long to start. Try another one"));
+            }
+        }
         // Only fetch the video, not extras such as samples or subtitles of other episodes.
-        self.session
+        let updated = self
+            .session
             .update_only_files(&handle, &{
                 // Two episodes of one pack can be wanted at once, so what was already chosen stays.
                 let mut wanted = HashSet::from([file_id]);
@@ -142,8 +156,13 @@ impl TorrentEngine {
                 }
                 wanted
             })
-            .await
-            .map_err(|e| network(format!("Could not prepare the video: {e}")))?;
+            .await;
+        if let Err(e) = updated {
+            if !already {
+                self.remove(handle.id()).await;
+            }
+            return Err(network(format!("Could not prepare the video: {e}")));
+        }
 
         let (path, len) = &files[file_id];
         let torrent_id = handle.id();

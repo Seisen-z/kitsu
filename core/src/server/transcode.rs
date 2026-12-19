@@ -2,14 +2,18 @@
 //! ffmpeg copies the picture and turns the sound into AAC, and the player plays that instead.
 //! The output is a live stream (no length), so the player restarts it at the time you seek to.
 
-use super::Registry;
+use super::ServerState;
 use axum::body::Body;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, Method, StatusCode};
 use axum::response::Response;
+use serde::{Deserialize, Serialize};
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::Command;
 use tokio_util::io::ReaderStream;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Where ffmpeg lives: next to the app first, then on the PATH.
 pub(crate) fn program(name: &str) -> String {
@@ -27,6 +31,7 @@ pub(crate) fn program(name: &str) -> String {
 /// every time a video is read.
 pub(crate) fn command(name: &str) -> Command {
     let mut cmd = Command::new(program(name));
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd
@@ -34,31 +39,46 @@ pub(crate) fn command(name: &str) -> Command {
 
 /// True when ffmpeg can be started.
 pub async fn available() -> bool {
-    command("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().await.map(|s| s.success()).unwrap_or(false)
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        command("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status(),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .map(|s| s.success())
+    .unwrap_or(false)
 }
 
 /// Length of the video in seconds, read from its header.
 pub async fn duration(url: &str) -> Option<f64> {
-    let out = command("ffprobe")
-        .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", url])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().ok().filter(|d| *d > 0.0)
+    let out = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        command("ffprobe")
+            .args(["-v", "error", "-user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36", "-show_entries", "format=duration", "-of", "csv=p=0", url])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0)
 }
 
 /// How many milliseconds the picture starts after the sound in the file (negative: before). A fragmented mp4
 /// starts every track at zero, so without this correction the sound would play that much early.
 pub async fn skew_ms(url: &str) -> i32 {
-    let out = command("ffprobe")
-        .args(["-v", "error", "-show_entries", "stream=codec_type,start_time", "-of", "csv=p=0", url])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .await;
-    out.ok().map(|o| skew_from(&String::from_utf8_lossy(&o.stdout))).unwrap_or(0)
+    let out = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        command("ffprobe")
+            .args(["-v", "error", "-show_entries", "stream=codec_type,start_time", "-of", "csv=p=0", url])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await;
+    out.ok().and_then(|r| r.ok()).map(|o| skew_from(&String::from_utf8_lossy(&o.stdout))).unwrap_or(0)
 }
 
 /// Reads ffprobe lines such as `video,0.600000` and `audio,0.000000`.
@@ -73,16 +93,23 @@ fn skew_from(text: &str) -> i32 {
 /// The time of the picture frame ffmpeg can start from at or before `at`. Copying the picture can only start on
 /// such a frame, so the player must treat this time as where the stream begins.
 pub async fn start_near(url: &str, at: f64) -> f64 {
-    if at <= 0.5 {
+    if !at.is_finite() || at <= 0.5 {
         return 0.0;
     }
-    let out = command("ffprobe")
-        .args(["-v", "error", "-select_streams", "v:0", "-read_intervals", &format!("{at:.3}%+#1"), "-show_entries", "packet=pts_time", "-of", "csv=p=0", url])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .await;
-    out.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().and_then(|l| l.trim().parse::<f64>().ok())).filter(|k| *k >= 0.0 && *k <= at).unwrap_or(at)
+    let out = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        command("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0", "-read_intervals", &format!("{at:.3}%+#1"), "-show_entries", "packet=pts_time", "-of", "csv=p=0", url])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await;
+    out.ok()
+        .and_then(|r| r.ok())
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().and_then(|l| l.trim().parse::<f64>().ok()))
+        .filter(|k| k.is_finite() && *k >= 0.0 && *k <= at)
+        .unwrap_or(at)
 }
 
 /// Sound timing: a positive delay plays the sound later, a negative one earlier.
@@ -95,33 +122,115 @@ fn sound_filter(delay_ms: i32) -> String {
     format!("{shift}aresample=async=1:first_pts=0")
 }
 
-/// ffmpeg arguments: read `input` from `start` seconds, copy the picture, make the first sound track AAC.
-fn args(input: &str, start: f64, delay_ms: i32) -> Vec<String> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioTrack {
+    pub index: u32,
+    pub language: String,
+    pub label: String,
+}
+
+fn readable_lang(code: &str) -> Option<&'static str> {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "en" | "eng" => Some("English"),
+        "ja" | "jpn" => Some("Japanese"),
+        "hi" | "hin" => Some("Hindi"),
+        "ta" | "tam" => Some("Tamil"),
+        "te" | "tel" => Some("Telugu"),
+        "es" | "spa" => Some("Spanish"),
+        "fr" | "fre" | "fra" => Some("French"),
+        "de" | "ger" | "deu" => Some("German"),
+        "it" | "ita" => Some("Italian"),
+        "pt" | "por" => Some("Portuguese"),
+        "ru" | "rus" => Some("Russian"),
+        "ko" | "kor" => Some("Korean"),
+        "zh" | "chi" | "zho" => Some("Chinese"),
+        "ar" | "ara" => Some("Arabic"),
+        "tr" | "tur" => Some("Turkish"),
+        "pl" | "pol" => Some("Polish"),
+        _ => None,
+    }
+}
+
+/// Lists every audio track in the video so the player can switch languages (e.g. Hindi -> English).
+pub async fn audio_tracks(url: &str) -> Vec<AudioTrack> {
+    let out = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        command("ffprobe")
+            .args([
+                "-v", "error",
+                "-select_streams", "a",
+                "-show_entries", "stream=channels:stream_tags=language,title",
+                "-of", "json",
+                url,
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await;
+    let Ok(Ok(output)) = out else { return Vec::new() };
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else { return Vec::new() };
+    let mut tracks = Vec::new();
+    for (i, s) in json["streams"].as_array().into_iter().flatten().enumerate() {
+        let lang = s["tags"]["language"].as_str().unwrap_or("").trim().to_string();
+        let title = s["tags"]["title"].as_str().unwrap_or("").trim();
+        let channels = s["channels"].as_u64().unwrap_or(0);
+        let base = if let Some(name) = readable_lang(&lang) {
+            name.to_string()
+        } else if !title.is_empty() {
+            title.to_string()
+        } else if !lang.is_empty() && !lang.eq_ignore_ascii_case("und") {
+            lang.to_uppercase()
+        } else {
+            format!("Track {}", i + 1)
+        };
+        let label = match channels {
+            6 => format!("{base} · 5.1"),
+            8 => format!("{base} · 7.1"),
+            _ => base,
+        };
+        tracks.push(AudioTrack { index: i as u32, language: lang, label });
+    }
+    tracks
+}
+
+/// ffmpeg arguments: read `input` from `start` seconds, copy the picture, make the chosen sound track AAC.
+fn args(input: &str, start: f64, delay_ms: i32, audio_track: u32) -> Vec<String> {
     let mut a: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-fflags".into(), "+genpts".into()];
     if start > 0.5 {
         a.extend(["-ss".into(), format!("{start:.3}")]);
     }
+    let audio_map = format!("0:a:{audio_track}?");
     a.extend(
-        ["-i", input, "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-af", &sound_filter(delay_ms), "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-sn", "-movflags", "frag_keyframe+empty_moov+default_base_moof+negative_cts_offsets", "-f", "mp4", "pipe:1"]
+        ["-i", input, "-map", "0:v:0", "-map", &audio_map, "-c:v", "copy", "-af", &sound_filter(delay_ms), "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-sn", "-movflags", "frag_keyframe+empty_moov+default_base_moof+negative_cts_offsets", "-f", "mp4", "pipe:1"]
             .map(String::from),
     );
     a
 }
 
-pub(super) async fn serve(State(registry): State<Registry>, Path(id): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
-    let known = registry.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id);
-    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
-    let (true, Some(host)) = (known, host) else { return status(StatusCode::NOT_FOUND) };
+pub(super) async fn serve(State(state): State<ServerState>, method: Method, Path(id): Path<String>, RawQuery(query): RawQuery) -> Response {
+    let known = state.registry.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id);
+    if !known {
+        return status(StatusCode::NOT_FOUND);
+    }
+    if method == Method::HEAD {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::CONTENT_TYPE, "video/mp4")
+            .body(Body::empty())
+            .expect("valid response");
+    }
     let param = |name: &str| query.as_deref().unwrap_or("").split('&').find_map(|p| p.strip_prefix(name)).map(str::to_owned);
-    let start = param("start=").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    let start = param("start=").and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
     let delay = param("delay=").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0).clamp(-10000, 10000);
+    let audio = param("audio=").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
 
     let spawned = command("ffmpeg")
-        .args(args(&format!("http://{host}/stream/{id}"), start.max(0.0), delay))
+        .args(args(&format!("http://127.0.0.1:{}/stream/{id}", state.port), start, delay, audio))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
         .spawn();
     let Ok(mut child) = spawned else { return status(StatusCode::SERVICE_UNAVAILABLE) };
     let Some(out) = child.stdout.take() else { return status(StatusCode::INTERNAL_SERVER_ERROR) };
@@ -162,10 +271,11 @@ mod tests {
 
     #[test]
     fn starts_at_the_asked_time_only_when_seeking() {
-        assert!(!args("in", 0.0, 0).contains(&"-ss".to_string()));
-        let a = args("in", 90.5, 0);
+        assert!(!args("in", 0.0, 0, 0).contains(&"-ss".to_string()));
+        let a = args("in", 90.5, 0, 1);
         let i = a.iter().position(|x| x == "-ss").unwrap();
         assert_eq!(a[i + 1], "90.500");
+        assert!(a.contains(&"0:a:1?".to_string()));
         assert!(i < a.iter().position(|x| x == "-i").unwrap(), "-ss must come before -i to seek fast");
     }
 }

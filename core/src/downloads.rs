@@ -4,13 +4,16 @@
 
 use crate::db::SharedDb;
 use crate::error::{CoreError, ErrorKind, Result};
-use crate::torrent::{local_key, TorrentEngine, TorrentSource};
+use crate::hls;
 use crate::server::StreamSource;
+use crate::torrent::{local_key as torrent_key, TorrentEngine, TorrentSource};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::io::AsyncWriteExt;
 
 const SETTING: &str = "downloads";
 
@@ -26,9 +29,43 @@ struct Entry {
     total: u64,
 }
 
+fn storage_key(source: &str) -> Option<String> {
+    hls::local_key(source)
+        .or_else(|| crate::stremio_http::local_key(source))
+        .or_else(|| file_key(source))
+        .or_else(|| torrent_key(source))
+}
+
+/// The key of a plain video file link (a movie or episode served over HTTP), so a saved copy can be found again.
+/// HLS playlists and magnets have their own keys.
+pub fn file_key(source: &str) -> Option<String> {
+    let s = source.trim();
+    let lower = s.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) || lower.contains(".m3u8") {
+        return None;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(format!("local:file:{h:016x}"))
+}
+
+#[derive(Clone)]
+struct HlsJob {
+    done_bytes: Arc<AtomicU64>,
+    done_segs: Arc<AtomicU64>,
+    total_segs: Arc<AtomicU64>,
+    finished_path: Arc<Mutex<Option<PathBuf>>>,
+    cancel: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 struct Active {
+    generation: u64,
     source: Option<Arc<TorrentSource>>,
+    hls: Option<HlsJob>,
     error: Option<String>,
 }
 
@@ -36,6 +73,7 @@ pub struct Downloads {
     db: SharedDb,
     folder: PathBuf,
     active: Arc<Mutex<HashMap<String, Active>>>,
+    next_gen: AtomicU64,
 }
 
 fn key_of(anime: &Value, episode: u32) -> Option<String> {
@@ -44,7 +82,7 @@ fn key_of(anime: &Value, episode: u32) -> Option<String> {
 
 impl Downloads {
     pub fn new(db: SharedDb, folder: PathBuf) -> Self {
-        Self { db, folder, active: Arc::default() }
+        Self { db, folder, active: Arc::default(), next_gen: AtomicU64::new(1) }
     }
 
     fn read(&self) -> Vec<Entry> {
@@ -57,9 +95,11 @@ impl Downloads {
         let _ = self.db.lock().unwrap_or_else(|e| e.into_inner()).set_setting(SETTING, &text);
     }
 
-    /// True when some download still needs the torrent engine.
-    pub fn unfinished(&self) -> bool {
-        self.read().iter().any(|e| !e.done)
+    /// True when some torrent download still needs the torrent engine.
+    pub fn unfinished_torrents(&self) -> bool {
+        self.read()
+            .iter()
+            .any(|e| !e.done && hls::local_key(&e.magnet).is_none() && crate::stremio_http::local_key(&e.magnet).is_none())
     }
 
     /// Torrents the engine holds for downloads, which must not be removed with the streaming cache.
@@ -68,10 +108,10 @@ impl Downloads {
     }
 
     /// Adds a video to the downloads and starts it. Asking for one that is already there does nothing.
-    pub fn start(&self, engine: TorrentEngine, anime: Value, episode: u32, magnet: String) -> Result<()> {
+    pub fn start(&self, engine: Option<TorrentEngine>, anime: Value, episode: u32, magnet: String) -> Result<()> {
         let key = key_of(&anime, episode).ok_or_else(|| CoreError::new(ErrorKind::Invalid, "This title has no id"))?;
-        if local_key(&magnet).is_none() {
-            return Err(CoreError::new(ErrorKind::Invalid, "Only magnet sources can be downloaded"));
+        if storage_key(&magnet).is_none() {
+            return Err(CoreError::new(ErrorKind::Invalid, "Only magnet or HLS sources can be downloaded"));
         }
         let mut list = self.read();
         if let Some(found) = list.iter_mut().find(|e| key_of(&e.anime, e.episode).as_deref() == Some(&key)) {
@@ -84,31 +124,92 @@ impl Downloads {
             list.push(Entry { anime, episode, magnet, done: false, total: 0 });
         }
         self.write(&list);
-        self.active.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        let prev = self.active.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        if let Some(prev) = prev {
+            if let Some(job) = prev.hls {
+                job.cancel.store(true, Ordering::Release);
+            }
+            if let (Some(source), Some(eng)) = (prev.source, engine.clone()) {
+                tokio::spawn(async move {
+                    eng.remove(source.torrent_id()).await;
+                });
+            }
+        }
         self.spawn(engine, key);
         Ok(())
     }
 
     /// Starts the job for one entry unless it is already running.
-    fn spawn(&self, engine: TorrentEngine, key: String) {
+    fn spawn(&self, engine: Option<TorrentEngine>, key: String) {
         let Some(entry) = self.read().into_iter().find(|e| key_of(&e.anime, e.episode).as_deref() == Some(&key) && !e.done) else { return };
+        let hls_target = if let Some(embed) = entry.magnet.trim().strip_prefix("hls://") {
+            Some(HlsDownloadTarget::Embed(embed.to_string()))
+        } else if file_key(&entry.magnet).is_some() {
+            Some(HlsDownloadTarget::File(entry.magnet.trim().to_string()))
+        } else {
+            crate::stremio_http::decode_hls_direct(&entry.magnet).map(|(url, referer)| HlsDownloadTarget::Direct { url, referer })
+        };
+        if let Some(target) = hls_target {
+            let gen_id = self.next_gen.fetch_add(1, Ordering::Relaxed);
+            let job = HlsJob {
+                done_bytes: Arc::new(AtomicU64::new(0)),
+                done_segs: Arc::new(AtomicU64::new(0)),
+                total_segs: Arc::new(AtomicU64::new(0)),
+                finished_path: Arc::new(Mutex::new(None)),
+                cancel: Arc::new(AtomicBool::new(false)),
+            };
+            {
+                let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                if active.contains_key(&key) {
+                    return;
+                }
+                active.insert(key.clone(), Active { generation: gen_id, source: None, hls: Some(job.clone()), error: None });
+            }
+            let active = self.active.clone();
+            let folder = self.folder.clone();
+            let file_hash = storage_key(&entry.magnet).unwrap_or_else(|| key.replace(':', "_")).replace(':', "_");
+            tokio::spawn(async move {
+                let res = download_hls_to_disk(target, &folder, &file_hash, &job).await;
+                let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = active.get_mut(&key) {
+                    if slot.generation == gen_id {
+                        match res {
+                            Ok(path) => *job.finished_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(path),
+                            Err(e) => slot.error = Some(e.message),
+                        }
+                    }
+                }
+            });
+            return;
+        }
+        let Some(engine) = engine else { return };
+        let gen_id = self.next_gen.fetch_add(1, Ordering::Relaxed);
         {
             let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
             if active.contains_key(&key) {
                 return;
             }
-            active.insert(key.clone(), Active::default());
+            active.insert(key.clone(), Active { generation: gen_id, source: None, hls: None, error: None });
         }
         let active = self.active.clone();
         let folder = self.folder.clone();
         tokio::spawn(async move {
             let result = engine.add_magnet_to(&entry.magnet, Some(&folder)).await;
-            let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = active.get_mut(&key) {
-                match result {
-                    Ok(source) => slot.source = Some(Arc::new(source)),
-                    Err(e) => slot.error = Some(e.message),
+            let stale_torrent = {
+                let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
+                match active.get_mut(&key) {
+                    Some(slot) if slot.generation == gen_id => {
+                        match result {
+                            Ok(source) => slot.source = Some(Arc::new(source)),
+                            Err(e) => slot.error = Some(e.message),
+                        }
+                        None
+                    }
+                    _ => result.ok().map(|s| s.torrent_id()),
                 }
+            };
+            if let Some(tid) = stale_torrent {
+                engine.remove(tid).await;
             }
         });
     }
@@ -120,23 +221,50 @@ impl Downloads {
         let mut out = Vec::new();
         for e in entries.iter_mut() {
             let key = key_of(&e.anime, e.episode).unwrap_or_default();
-            let (state, got, total, message) = if e.done {
-                ("done", e.total, e.total, None)
+            let (state, got, total, progress_override, message) = if e.done {
+                ("done", e.total, e.total, None, None)
             } else {
-                if let Some(engine) = &engine {
-                    self.spawn(engine.clone(), key.clone());
-                }
+                self.spawn(engine.clone(), key.clone());
                 let snapshot = {
                     let active = self.active.lock().unwrap_or_else(|a| a.into_inner());
-                    active.get(&key).map(|a| (a.source.clone(), a.error.clone()))
+                    active.get(&key).map(|a| (a.source.clone(), a.hls.clone(), a.error.clone()))
                 };
                 match snapshot {
-                    Some((Some(source), _)) => {
+                    Some((_, Some(job), Some(error))) => {
+                        let got = job.done_bytes.load(Ordering::Relaxed);
+                        ("failed", got, 0, None, Some(error))
+                    }
+                    Some((_, Some(job), None)) => {
+                        let done_path = job.finished_path.lock().unwrap_or_else(|x| x.into_inner()).clone();
+                        let got = job.done_bytes.load(Ordering::Relaxed);
+                        if let Some(path) = done_path {
+                            let len = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(got);
+                            if let Some(k) = storage_key(&e.magnet) {
+                                let _ = self.db.lock().unwrap_or_else(|x| x.into_inner()).set_setting(&k, &format!("{len}|{}", path.display()));
+                            }
+                            e.done = true;
+                            e.total = len;
+                            changed = true;
+                            self.active.lock().unwrap_or_else(|a| a.into_inner()).remove(&key);
+                            ("done", len, len, Some(1.0), None)
+                        } else {
+                            let segs = job.done_segs.load(Ordering::Relaxed);
+                            let total_segs = job.total_segs.load(Ordering::Relaxed);
+                            if total_segs > 0 {
+                                let frac = (segs as f64 / total_segs as f64).clamp(0.0, 0.99);
+                                let est = if segs > 0 { (got as f64 / frac) as u64 } else { 0 };
+                                ("downloading", got, est, Some(frac), None)
+                            } else {
+                                ("starting", 0, 0, Some(0.0), None)
+                            }
+                        }
+                    }
+                    Some((Some(source), None, _)) => {
                         let (got, total) = source.progress();
                         if total > 0 && got >= total {
                             // Complete: remember where the file is so it plays from disk, then let the torrent go.
                             if let Some((k, path)) = source.finished_file() {
-                                let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(total);
+                                let len = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(total);
                                 let _ = self.db.lock().unwrap_or_else(|x| x.into_inner()).set_setting(&k, &format!("{len}|{}", path.display()));
                             }
                             e.done = true;
@@ -146,16 +274,16 @@ impl Downloads {
                                 engine.forget(source.torrent_id()).await;
                             }
                             self.active.lock().unwrap_or_else(|a| a.into_inner()).remove(&key);
-                            ("done", total, total, None)
+                            ("done", total, total, None, None)
                         } else {
-                            ("downloading", got, total, None)
+                            ("downloading", got, total, None, None)
                         }
                     }
-                    Some((None, Some(error))) => ("failed", 0, 0, Some(error)),
-                    _ => ("starting", 0, 0, None),
+                    Some((None, None, Some(error))) => ("failed", 0, 0, None, Some(error)),
+                    _ => ("starting", 0, 0, None, None),
                 }
             };
-            let progress = if total > 0 { got as f64 / total as f64 } else { 0.0 };
+            let progress = progress_override.unwrap_or_else(|| if total > 0 { got as f64 / total as f64 } else { 0.0 });
             out.push(json!({ "anime": e.anime, "episode": e.episode, "magnet": e.magnet, "state": state, "progress": progress, "bytes": got, "total": total, "message": message }));
         }
         if changed {
@@ -172,13 +300,18 @@ impl Downloads {
         let entry = list.remove(i);
         self.write(&list);
         let running = self.active.lock().unwrap_or_else(|a| a.into_inner()).remove(&key);
-        if let (Some(Active { source: Some(source), .. }), Some(engine)) = (running, &engine) {
-            engine.remove(source.torrent_id()).await;
+        if let Some(running) = running {
+            if let Some(job) = running.hls {
+                job.cancel.store(true, Ordering::Release);
+            }
+            if let (Some(source), Some(engine)) = (running.source, &engine) {
+                engine.remove(source.torrent_id()).await;
+            }
         }
-        if let Some(k) = local_key(&entry.magnet) {
+        if let Some(k) = storage_key(&entry.magnet) {
             let saved = self.db.lock().unwrap_or_else(|x| x.into_inner()).setting(&k).ok().flatten();
             if let Some((_, path)) = saved.as_deref().and_then(|s| s.split_once('|')) {
-                let _ = std::fs::remove_file(path);
+                let _ = tokio::fs::remove_file(path).await;
             }
             let _ = self.db.lock().unwrap_or_else(|x| x.into_inner()).set_setting(&k, "");
         }
@@ -191,5 +324,199 @@ impl Downloads {
             read.flatten().map(|e| match e.metadata() { Ok(m) if m.is_dir() => size(&e.path()), Ok(m) => m.len(), Err(_) => 0 }).sum()
         }
         size(&self.folder)
+    }
+}
+
+enum HlsDownloadTarget {
+    /// A plain video file link, saved as it is.
+    File(String),
+    Embed(String),
+    Direct { url: String, referer: Option<String> },
+}
+
+/// Saves a video file link to disk. Progress counts bytes in `done_segs` and `total_segs`, so it reads like a playlist.
+/// A download that stopped (no signal, the app closed) carries on from the bytes already on disk.
+async fn download_file_to_disk(url: &str, folder: &std::path::Path, file_hash: &str, job: &HlsJob) -> Result<PathBuf> {
+    let client = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| CoreError::new(ErrorKind::Network, e.to_string()))?;
+    tokio::fs::create_dir_all(folder).await.map_err(|e| CoreError::new(ErrorKind::Storage, e.to_string()))?;
+    let part = folder.join(format!("{file_hash}.part"));
+    let have = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
+    let mut req = client.get(url);
+    if have > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+    }
+    let mut res = req.send().await.map_err(|e| CoreError::new(ErrorKind::Network, format!("Could not reach the video: {e}")))?;
+    // 206 carries on from `have`. Anything else sends the whole file, so the old bytes are thrown away.
+    let resumed = have > 0 && res.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    if !res.status().is_success() {
+        if have > 0 && res.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            // The part already holds the whole file.
+            return finish_file(&part, folder, file_hash, "mp4").await;
+        }
+        return Err(CoreError::new(ErrorKind::Network, format!("The video link answered with status {}", res.status())));
+    }
+    let kind = res.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    let ext = if kind.contains("matroska") || url.split('?').next().unwrap_or("").to_ascii_lowercase().ends_with(".mkv") { "mkv" } else { "mp4" };
+    let start = if resumed { have } else { 0 };
+    let known = res.content_length().is_some();
+    // Without a length the bar cannot move, so it shows as started until the file is complete.
+    job.total_segs.store(res.content_length().map_or(1, |n| n + start), Ordering::Relaxed);
+    let mut file = if resumed {
+        tokio::fs::OpenOptions::new().append(true).open(&part).await
+    } else {
+        tokio::fs::File::create(&part).await
+    }
+    .map_err(|e| CoreError::new(ErrorKind::Storage, e.to_string()))?;
+    let mut got: u64 = start;
+    job.done_bytes.store(got, Ordering::Relaxed);
+    if known {
+        job.done_segs.store(got, Ordering::Relaxed);
+    }
+    loop {
+        if job.cancel.load(Ordering::Acquire) {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(CoreError::new(ErrorKind::Invalid, "Download cancelled"));
+        }
+        let Some(chunk) = res.chunk().await.map_err(|e| CoreError::new(ErrorKind::Network, format!("The download stopped: {e}")))? else { break };
+        file.write_all(&chunk).await.map_err(|e| CoreError::new(ErrorKind::Storage, e.to_string()))?;
+        got += chunk.len() as u64;
+        job.done_bytes.store(got, Ordering::Relaxed);
+        if known {
+            job.done_segs.store(got, Ordering::Relaxed);
+        }
+    }
+    file.flush().await.map_err(|e| CoreError::new(ErrorKind::Storage, e.to_string()))?;
+    drop(file);
+    if got == 0 {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(CoreError::new(ErrorKind::NotFound, "The video link sent no data"));
+    }
+    finish_file(&part, folder, file_hash, ext).await
+}
+
+async fn finish_file(part: &std::path::Path, folder: &std::path::Path, file_hash: &str, ext: &str) -> Result<PathBuf> {
+    let final_path = folder.join(format!("{file_hash}.{ext}"));
+    tokio::fs::rename(part, &final_path).await.map_err(|e| CoreError::new(ErrorKind::Storage, e.to_string()))?;
+    Ok(final_path)
+}
+
+async fn download_hls_to_disk(target: HlsDownloadTarget, folder: &std::path::Path, file_hash: &str, job: &HlsJob) -> Result<PathBuf> {
+    if let HlsDownloadTarget::File(url) = &target {
+        return download_file_to_disk(url, folder, file_hash, job).await;
+    }
+    let (m3u8, referer, edges) = match target {
+        HlsDownloadTarget::File(_) => unreachable!("handled above"),
+        HlsDownloadTarget::Embed(embed_url) => {
+            let resolved = hls::resolve_embed(&embed_url).await?;
+            (resolved.m3u8, resolved.referer, resolved.edges)
+        }
+        HlsDownloadTarget::Direct { url, referer } => (url, referer.unwrap_or_default(), Vec::new()),
+    };
+    let (res, master_url) = hls::fetch_with_edges(&m3u8, &referer, &edges).await?;
+    let master_text = res.text().await.map_err(|e| CoreError::new(ErrorKind::Network, e.to_string()))?;
+    let (playlist_text, playlist_url) = match hls::pick_best_variant(&master_text, &master_url) {
+        Some(variant_url) => {
+            let (r, final_url) = hls::fetch_with_edges(&variant_url, &referer, &edges).await?;
+            let text = r.text().await.map_err(|e| CoreError::new(ErrorKind::Network, e.to_string()))?;
+            (text, final_url)
+        }
+        None => (master_text, master_url),
+    };
+    let segs = hls::segment_urls(&playlist_text, &playlist_url);
+    if segs.is_empty() {
+        return Err(CoreError::new(ErrorKind::NotFound, "This stream has no downloadable segments"));
+    }
+    job.total_segs.store(segs.len() as u64, Ordering::Relaxed);
+    tokio::fs::create_dir_all(folder).await.map_err(|e| CoreError::new(ErrorKind::Storage, e.to_string()))?;
+    let part = folder.join(format!("{file_hash}.ts.part"));
+    let final_path = folder.join(format!("{file_hash}.ts"));
+    let mut file = tokio::fs::File::create(&part).await.map_err(|e| CoreError::new(ErrorKind::Storage, e.to_string()))?;
+    for (i, seg_url) in segs.iter().enumerate() {
+        if job.cancel.load(Ordering::Acquire) {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(CoreError::new(ErrorKind::Invalid, "Download cancelled"));
+        }
+        let (r, _) = hls::fetch_with_edges(seg_url, &referer, &edges).await?;
+        let bytes = r.bytes().await.map_err(|e| CoreError::new(ErrorKind::Network, e.to_string()))?;
+        file.write_all(&bytes).await.map_err(|e| CoreError::new(ErrorKind::Storage, e.to_string()))?;
+        job.done_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        job.done_segs.store((i + 1) as u64, Ordering::Relaxed);
+    }
+    file.flush().await.map_err(|e| CoreError::new(ErrorKind::Storage, e.to_string()))?;
+    drop(file);
+    tokio::fs::rename(&part, &final_path).await.map_err(|e| CoreError::new(ErrorKind::Storage, e.to_string()))?;
+    Ok(final_path)
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+    use crate::server::StreamServer;
+
+    #[test]
+    fn plain_links_get_a_key_but_playlists_and_magnets_do_not() {
+        assert!(file_key("https://pengu.uk/play/abc").is_some());
+        assert_eq!(file_key("https://pengu.uk/play/abc"), file_key("https://pengu.uk/play/abc"));
+        assert_ne!(file_key("https://pengu.uk/play/abc"), file_key("https://pengu.uk/play/abd"));
+        assert!(file_key("https://cdn.example/master.m3u8").is_none());
+        assert!(file_key("magnet:?xt=urn:btih:abc").is_none());
+        assert!(file_key("hls-direct://https://cdn.example/a").is_none());
+    }
+
+    #[tokio::test]
+    async fn saves_a_video_link_to_disk() {
+        let src = std::env::temp_dir().join(format!("kitsu_{}_src.mkv", std::process::id()));
+        let bytes: Vec<u8> = (0..120_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &bytes).unwrap();
+        let server = StreamServer::start().await.unwrap();
+        let url = server.add_file(&src).await.unwrap().url;
+        let folder = std::env::temp_dir().join(format!("kitsu_{}_saved", std::process::id()));
+        let job = HlsJob {
+            done_bytes: Arc::new(AtomicU64::new(0)),
+            done_segs: Arc::new(AtomicU64::new(0)),
+            total_segs: Arc::new(AtomicU64::new(0)),
+            finished_path: Arc::new(Mutex::new(None)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let saved = download_file_to_disk(&url, &folder, "movie", &job).await.unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+        assert_eq!(saved.extension().and_then(|e| e.to_str()), Some("mkv"));
+        assert_eq!(job.done_segs.load(Ordering::Relaxed), 120_000);
+        assert_eq!(job.total_segs.load(Ordering::Relaxed), 120_000);
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[tokio::test]
+    async fn carries_on_from_the_bytes_already_saved() {
+        let src = std::env::temp_dir().join(format!("kitsu_{}_resume_src.mkv", std::process::id()));
+        let bytes: Vec<u8> = (0..120_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &bytes).unwrap();
+        let server = StreamServer::start().await.unwrap();
+        let url = server.add_file(&src).await.unwrap().url;
+        let folder = std::env::temp_dir().join(format!("kitsu_{}_resume", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // A stopped download left the first 50 000 bytes behind.
+        std::fs::write(folder.join("movie.part"), &bytes[..50_000]).unwrap();
+        let job = HlsJob {
+            done_bytes: Arc::new(AtomicU64::new(0)),
+            done_segs: Arc::new(AtomicU64::new(0)),
+            total_segs: Arc::new(AtomicU64::new(0)),
+            finished_path: Arc::new(Mutex::new(None)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let saved = download_file_to_disk(&url, &folder, "movie", &job).await.unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+        assert_eq!(job.total_segs.load(Ordering::Relaxed), 120_000);
+        assert_eq!(job.done_segs.load(Ordering::Relaxed), 120_000);
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

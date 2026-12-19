@@ -19,9 +19,26 @@ import 'widgets/ui.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
-  await RustLib.init();
-  final dir = await getApplicationSupportDirectory();
-  await startCore(dir.path);
+  try {
+    await RustLib.init();
+    final dir = await getApplicationSupportDirectory();
+    await startCore(dir.path);
+  } catch (e) {
+    runApp(MaterialApp(
+      title: 'Kitsu',
+      debugShowCheckedModeBanner: false,
+      theme: kitsuTheme(),
+      home: Scaffold(
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Text('Kitsu could not start.\n$e', textAlign: TextAlign.center, style: const TextStyle(color: muted)),
+          ),
+        ),
+      ),
+    ));
+    return;
+  }
   // Picks up downloads that were running when the app closed.
   downloads.refresh();
   applyAlerts().catchError((_) {});
@@ -59,6 +76,7 @@ class _ShellState extends State<Shell> {
     NavItem('Anime', Icons.play_circle_outline_rounded, Icons.play_circle_rounded),
     NavItem('Movies', Icons.movie_outlined, Icons.movie_rounded),
     NavItem('TV Shows', Icons.live_tv_outlined, Icons.live_tv_rounded),
+    NavItem('Downloads', Icons.download_outlined, Icons.download_rounded),
     NavItem('Settings', Icons.tune_rounded, Icons.tune_rounded),
   ];
 
@@ -82,6 +100,7 @@ class _ShellState extends State<Shell> {
                 AnimeScreen(),
                 CinemaScreen(kind: 'Movie', title: 'Movies'),
                 CinemaScreen(kind: 'Series', title: 'TV Shows'),
+                DownloadsScreen(),
                 SettingsScreen(),
               ],
             ),
@@ -91,7 +110,7 @@ class _ShellState extends State<Shell> {
                 right: 8,
                 child: Row(children: [
                   _TopButton(Icons.notifications_none_rounded, 'Notifications', () => _open(const NotificationsScreen())),
-                  _TopButton(Icons.download_rounded, 'Downloads', () => _open(const DownloadsScreen())),
+                  _TopButton(Icons.download_rounded, 'Downloads', () => _select(3)),
                   _TopButton(Icons.search_rounded, 'Search', () => _open(SearchScreen(scope: tab))),
                 ]),
               ),

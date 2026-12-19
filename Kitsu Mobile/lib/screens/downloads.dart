@@ -1,15 +1,12 @@
 import 'package:flutter/material.dart';
 
-import '../core.dart';
 import '../downloads.dart';
 import '../playback.dart';
 import '../format.dart';
 import '../theme.dart';
-import '../widgets/settings_parts.dart';
-import '../widgets/state.dart';
 import '../widgets/ui.dart';
 
-/// What the phone keeps. Videos you watch are saved while they play, so watching again starts at once.
+/// Everything saved on the phone, and what is downloading now.
 class DownloadsScreen extends StatefulWidget {
   const DownloadsScreen({super.key});
 
@@ -18,88 +15,59 @@ class DownloadsScreen extends StatefulWidget {
 }
 
 class _DownloadsScreenState extends State<DownloadsScreen> {
-  num? used;
-  bool autoClear = false;
-  Object? error;
-
   @override
   void initState() {
     super.initState();
-    _load();
     downloads.refresh();
   }
 
-  Future<void> _load() async {
-    try {
-      final r = await Future.wait([ask('storage_bytes'), ask('get_setting', {'key': 'auto_clear'})]);
-      if (!mounted) return;
-      setState(() { used = r[0] as num; autoClear = r[1] == 'on'; error = null; });
-    } catch (e) {
-      if (mounted) setState(() => error = e);
-    }
-  }
-
-  Future<void> _clear() async {
-    try {
-      final left = await ask('clear_storage') as num;
-      if (mounted) setState(() => used = left);
-    } catch (e) {
-      if (mounted) setState(() => error = e);
-    }
-  }
-
-  Future<void> _auto(bool on) async {
-    setState(() => autoClear = on);
-    await ask('set_setting', {'key': 'auto_clear', 'value': on ? 'on' : 'off'});
-  }
-
   @override
-  Widget build(BuildContext context) => Scaffold(
-        body: SafeArea(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(4, 8, pagePad, 0),
-                child: Row(children: [
-                  Tappable(onTap: () => Navigator.of(context).maybePop(), child: const Padding(padding: EdgeInsets.all(12), child: Icon(Icons.arrow_back_rounded))),
-                  const Text('Downloads', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w700, letterSpacing: -0.3)),
-                ]),
-              ),
-              Expanded(
-                child: error != null
-                    ? ErrorView(error: error!, onRetry: _load)
-                    : ListView(
-                        padding: const EdgeInsets.symmetric(horizontal: pagePad),
-                        children: [
-                          const SizedBox(height: 12),
-                          ListenableBuilder(
-                            listenable: downloads,
-                            builder: (context, _) => downloads.items.isEmpty
-                                ? const Padding(
-                                    padding: EdgeInsets.symmetric(vertical: 20),
-                                    child: Text('Nothing downloaded yet. Tap the download icon on an episode or a movie.', style: TextStyle(color: muted, height: 1.4)),
-                                  )
-                                : Column(children: [for (final d in downloads.items) _Row(item: d, onChanged: _load)]),
-                          ),
+  Widget build(BuildContext context) => SafeArea(
+        bottom: false,
+        child: ListenableBuilder(
+          listenable: downloads,
+          builder: (context, _) {
+            final empty = downloads.items.isEmpty;
+            final header = [
+              const Text('Downloads', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w700, letterSpacing: -0.4)),
+              const SizedBox(height: 4),
+              const Text('Watch these without internet.', style: TextStyle(color: muted)),
+            ];
+            if (empty) {
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(pagePad, 16, pagePad, 0),
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  ...header,
+                  Expanded(
+                    child: Center(
+                      child: Padding(
+                        padding: EdgeInsets.only(bottom: navClearance(context)),
+                        child: Column(mainAxisSize: MainAxisSize.min, children: [
+                          Image.asset('assets/mascot/sleep.png', width: 190),
+                          const SizedBox(height: 20),
+                          const Text('Nothing downloaded yet', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
                           const SizedBox(height: 8),
-                          SettingsSection(title: 'Saved on this phone', rows: [
-                            SettingRow(
-                              title: 'Saved videos',
-                              hint: used == null ? 'Checking' : used! <= 0 ? 'Nothing is stored.' : '${sizeLabel(used!)} on this phone.',
-                              trailing: RowButton(label: 'Clear', onTap: _clear),
-                            ),
-                            SettingRow(
-                              title: 'Delete after watching',
-                              hint: 'Frees space when you leave a video. Off by default, so a video you watched again starts at once.',
-                              trailing: KitsuSwitch(on: autoClear, onChanged: _auto),
-                            ),
-                          ]),
-                        ],
+                          const Text(
+                            'Tap the download icon on an episode or a movie and it will show up here, ready to watch offline.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: muted, height: 1.4),
+                          ),
+                        ]),
                       ),
-              ),
-            ],
-          ),
+                    ),
+                  ),
+                ]),
+              );
+            }
+            return ListView(
+              padding: EdgeInsets.fromLTRB(pagePad, 16, pagePad, navClearance(context)),
+              children: [
+                ...header,
+                const SizedBox(height: 12),
+                for (final d in downloads.items) _Row(item: d, onChanged: downloads.refresh),
+              ],
+            );
+          },
         ),
       );
 }

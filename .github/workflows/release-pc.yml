@@ -50,12 +50,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          KITSU_CINEMA_ADDON: ${{ secrets.KITSU_CINEMA_ADDON }}
         with:
           projectPath: Kitsu PC
           tagName: ${{ env.TAG }}
           releaseName: "Kitsu PC ${{ env.TAG }}"
           releaseBody: "Install Kitsu with the setup file below. Existing installs update themselves."
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
       - name: Build Kitsu Setup (branded installer that carries the real installer)
@@ -98,3 +99,4 @@ jobs:
           gh release upload "$TAG" "installer-out/$NEW" installer-out/latest.json --clobber -R "$GITHUB_REPOSITORY"
           gh release delete-asset "$TAG" "$OLD" -y -R "$GITHUB_REPOSITORY"
           gh release delete-asset "$TAG" "$OLD.sig" -y -R "$GITHUB_REPOSITORY" || true
+          gh release edit "$TAG" --draft=false -R "$GITHUB_REPOSITORY"

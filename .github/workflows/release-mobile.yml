@@ -1,0 +1,105 @@
+# Releases Kitsu for phones. Runs only for tags that start with "mobile-v" (for example mobile-v1.0.0), so it
+# never touches the PC releases, which use "pc-v" tags.
+#
+# The release is marked as a pre-release on purpose. GitHub's "latest release" is what the PC updater reads
+# (releases/latest/download/latest.json), so a phone release must never become "latest".
+name: Release Mobile
+
+on:
+  push:
+    tags: ["mobile-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build, for example mobile-v1.0.0"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  KITSU_CINEMA_ADDON: ${{ secrets.KITSU_CINEMA_ADDON }}
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Kitsu Mobile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: The tag must match the app version
+        run: |
+          version="${TAG#mobile-v}"
+          app=$(grep '^version:' pubspec.yaml | sed 's/version: *//; s/+.*//')
+          if [ "$version" != "$app" ]; then echo "Tag $TAG does not match pubspec.yaml version $app"; exit 1; fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - name: Signing key
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/kitsu-release.jks"
+          echo "KITSU_KEYSTORE_PATH=$RUNNER_TEMP/kitsu-release.jks" >> "$GITHUB_ENV"
+          echo "KITSU_KEYSTORE_PASSWORD=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
+      - run: flutter pub get
+      - run: flutter build apk --release --target-platform android-arm64,android-arm
+      - name: Name the file
+        run: cp build/app/outputs/flutter-apk/app-release.apk "Kitsu_${TAG#mobile-}.apk"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: "Kitsu Mobile ${{ env.TAG }}"
+          body: "Android: download the APK and open it. Installing over an older Kitsu keeps your list and downloads. iPhone: see the .ipa (unsigned, install it with a sideloading tool)."
+          prerelease: true
+          make_latest: "false"
+          files: Kitsu Mobile/Kitsu_*.apk
+
+  ios:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: Kitsu Mobile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - run: flutter pub get
+      # No Apple developer account is needed to build. The app is left unsigned, so it is installed with a
+      # sideloading tool (AltStore, Sideloadly) that signs it with the person's own Apple ID.
+      - run: flutter build ios --release --no-codesign
+      - name: Pack the .ipa
+        run: |
+          mkdir -p Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/Runner.app
+          zip -qr "Kitsu_${TAG#mobile-}.ipa" Payload
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: "Kitsu Mobile ${{ env.TAG }}"
+          prerelease: true
+          make_latest: "false"
+          files: Kitsu Mobile/Kitsu_*.ipa
