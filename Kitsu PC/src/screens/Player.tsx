@@ -5,11 +5,11 @@ import { api, toCoreError } from "../api";
 import { Icon } from "../components/Icon";
 import { ControlButton, Popover, PopoverTitle, Row, Slider, Switch, Choice } from "../components/player/parts";
 import { savedMirror, saveMirror } from "../mirror";
+import { byCodec, getCodec } from "../codec";
 import { LogoLoader } from "../components/LogoLoader";
 import { Button, ErrorLine } from "../components/ui";
-import { byCodec, CodecSelect, getCodec, useCodec } from "../codec";
 import { useAsync } from "../hooks";
-import { autoOrder, autoState, isAuto, clock, episodeName, episodeShort, isCinema, mirrors, posterGradient } from "../lib";
+import { autoOrder, autoState, isAuto, clock, episodeName, episodeShort, isCinema, posterGradient } from "../lib";
 import { useNav } from "../nav";
 import type { AnimeSummary, Candidate, CoreError, SkipTimes, StreamHandle } from "../types";
 import { usePlayerPrefs, type Fit, type SubSize, type SubStyle } from "./playerPrefs";
@@ -129,7 +129,6 @@ export function Player({ anime, episode, input: given }: Props) {
   const [fileAudioTracks, setFileAudioTracks] = useState<{ index: number; language: string; label: string }[]>([]);
   const [audioIdx, setAudioIdx] = useState(0);
   const audioIdxRef = useRef(0);
-  const [codec, setCodec] = useCodec();
 
   const details = useAsync(() => api.details(anime.id), [anime.id]);
   // The name of this episode, when the details know it.
@@ -238,7 +237,7 @@ export function Player({ anime, episode, input: given }: Props) {
       converted.current = state;
       void load(el.currentTime, true);
     } catch (e) {
-      say((e as { message?: string })?.message ?? "Could not convert the sound. Try another mirror", 7000);
+      say((e as { message?: string })?.message ?? "Could not convert the sound. Try again", 7000);
     } finally {
       converting.current = false;
     }
@@ -845,11 +844,6 @@ export function Player({ anime, episode, input: given }: Props) {
     return () => { live = false; };
   }, [anime, episode]);
 
-  const openMirrors = () => {
-    setSub("mirror");
-    if (!mirrorList) api.releases(anime, episode).then(setMirrorList, () => setMirrorList([]));
-  };
-
   // Some releases carry the right name on the wrong video. The real length of the file is checked against the
   // film's listed running time and a warning is shown when it is far off.
   const expectedMin = useRef<Promise<number | null>>(Promise.resolve(null));
@@ -858,9 +852,6 @@ export function Player({ anime, episode, input: given }: Props) {
     expectedMin.current = api.details(anime.id).then((d) => d.episode_list.find((e) => e.number === episode)?.duration_min ?? null, () => null);
   }, [anime, episode]);
   const lengthChecked = useRef("");
-  // Set when the file's length does not match the movie: the viewer is offered another file, never switched on their own.
-  const [wrongFile, setWrongFile] = useState(false);
-  useEffect(() => setWrongFile(false), [anime.id, episode, stream?.stream_id]);
   const verifyLength = (v: HTMLVideoElement) => {
     if (!isCinema(anime) || !isFinite(v.duration) || v.duration < 120) return;
     const src = activeInput.current;
@@ -870,7 +861,7 @@ export function Player({ anime, episode, input: given }: Props) {
       if (!exp || !video.current || activeInput.current !== src) return;
       const actual = v.duration / 60;
       if (Math.abs(actual - exp) / exp <= (anime.format === "MOVIE" ? 0.15 : 0.4)) return;
-      setWrongFile(true);
+      say(`This file runs ${Math.round(actual)} min but the movie is ${exp} min. It may be the wrong video`, 9000);
     });
   };
 
@@ -1138,31 +1129,6 @@ export function Player({ anime, episode, input: given }: Props) {
         </div>
       )}
 
-      {wrongFile && (
-        <div className="absolute left-1/2 top-24 flex -translate-x-1/2 items-center gap-4 rounded-m bg-scrim/85 px-5 py-3 text-body" role="alert">
-          <span>This looks like a different video than the one you picked.</span>
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              const cur = activeInput.current;
-              if (cur) autoState.failed.add(cur);
-              const list = mirrorRef.current ?? [];
-              const quality = list.find((c) => c.magnet === cur)?.quality;
-              const pool = autoOrder(list).filter((c) => !autoState.failed.has(c.magnet));
-              const next = pool.find((c) => c.quality === quality) ?? pool[0];
-              setWrongFile(false);
-              if (!next) return say("No other file to try");
-              autoState.manual = true;
-              nav.replace({ name: "player", anime, episode, input: next.magnet });
-            }}
-            className="h-9 rounded-s bg-accent px-4 text-body font-semibold transition duration-fast ease-snap hover:opacity-90 active:scale-[0.97]"
-          >
-            Try another file
-          </button>
-          <button onClick={(e) => { e.stopPropagation(); setWrongFile(false); }} className="text-text-muted transition hover:text-text">Keep watching</button>
-        </div>
-      )}
-
       {toast && <div className="absolute left-1/2 top-24 -translate-x-1/2 rounded-m bg-scrim/80 px-4 py-2.5 text-body" role="status">{toast}</div>}
 
       {skipAction && (
@@ -1314,7 +1280,7 @@ export function Player({ anime, episode, input: given }: Props) {
                           )}
                         </>
                       ) : (
-                        <Row icon="browse" label="Mirror" value={quality} more onClick={openMirrors} />
+                        null
                       )}
                       <Row icon="play" label="Speed" value={speed === 1 ? "Normal" : `${speed}x`} more onClick={() => setSub("speed")} />
                       {!isCinema(anime) && !isHls && <Row icon="play" label="Sound sync" value={delayMs === 0 ? "Default" : `${delayMs > 0 ? "+" : ""}${delayMs} ms`} more onClick={() => setSub("sync")} />}
@@ -1423,45 +1389,6 @@ export function Player({ anime, episode, input: given }: Props) {
                           ))}
                           {directCandidates.length === 0 && <p className="px-4 py-2 text-caption text-text-muted">Only one quality is available for this stream</p>}
                         </>
-                      )}
-                    </>
-                  )}
-                  {sub === "mirror" && (
-                    <>
-                      <PopoverTitle onBack={() => setSub(null)}>{isHls ? "Server" : "Mirror"}</PopoverTitle>
-                      {!isHls && <div className="px-4 pb-2"><CodecSelect list={mirrorList ?? []} codec={codec} onChange={setCodec} /></div>}
-                      {mirrorList === null ? (
-                        <p className="px-4 py-3 text-text-muted">Loading</p>
-                      ) : isHls ? (
-                        mirrorList.length === 0 ? (
-                          <p className="px-4 py-3 text-text-muted">No other servers</p>
-                        ) : (
-                          mirrorList.map((release) => (
-                            <Row
-                              key={release.magnet}
-                              label={release.label}
-                              checked={release.magnet === activeInput.current}
-                              onClick={() => {
-                                save();
-                                { autoState.manual = true; nav.replace({ name: "player", anime, episode, input: release.magnet }); }
-                              }}
-                            />
-                          ))
-                        )
-                      ) : byCodec(mirrorList, codec).length === 0 ? (
-                        <p className="px-4 py-3 text-text-muted">No other mirrors</p>
-                      ) : (
-                        mirrors(byCodec(mirrorList, codec)).map(({ release, mirror }) => (
-                          <Row
-                            key={release.magnet}
-                            label={`${release.quality} · Mirror ${mirror}`}
-                            checked={release.magnet === activeInput.current}
-                            onClick={() => {
-                              save();
-                              { autoState.manual = true; nav.replace({ name: "player", anime, episode, input: release.magnet }); }
-                            }}
-                          />
-                        ))
                       )}
                     </>
                   )}

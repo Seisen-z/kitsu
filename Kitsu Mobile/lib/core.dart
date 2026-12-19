@@ -19,6 +19,7 @@ String friendly(Object error) {
       message = jsonDecode(m.group(1)!) as String;
     } catch (_) {}
   }
+  if (RegExp(r'^Could not reach the (link|video)', caseSensitive: false).hasMatch(message)) return "This video isn't available right now. Try again, or pick another source.";
   if (k == 'RateLimited') return 'Too many requests right now. Wait a moment and try again.';
   // Words that only make sense to a developer: request failures, addresses, status codes, parser complaints.
   final technical = RegExp(r'error sending|https?:|url|os error|tcp|dns|tls|certificate|timed out|timeout|connect|status \d|reqwest|hyper|json|expected |unexpected|panick|exception|\{|\}|unreadable|sent something', caseSensitive: false);

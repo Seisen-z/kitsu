@@ -1,7 +1,7 @@
 {
   "name": "kitsu-pc",
   "private": true,
-  "version": "0.1.4",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "tokens": "node scripts/gen-theme.mjs",

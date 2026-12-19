@@ -186,7 +186,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       }),
       player.stream.error.listen((e) {
         debugPrint('KITSU player error: $e');
-        if (mounted && e.isNotEmpty && !leaving) setState(() => error = 'This video could not be played. Try another mirror.');
+        if (mounted && e.isNotEmpty && !leaving) setState(() => error = "This video isn't available right now. Try again.");
       }),
     ]);
   }
@@ -807,32 +807,6 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         ]));
   }
 
-  Future<void> _mirrorSheet() async {
-    var list = mirrors;
-    if (list == null) {
-      try {
-        list = await findReleases(widget.anime, widget.episode);
-        mirrors = list;
-      } catch (_) {
-        list = const [];
-      }
-    }
-    if (!mounted) return;
-    final items = list;
-    _sheet(cinema ? 'Mirror' : 'Server', (context, set) => Column(children: [
-          if (items.isEmpty) Padding(padding: const EdgeInsets.all(20), child: Text(cinema ? 'No other releases found.' : 'No other servers found.', style: const TextStyle(color: muted))),
-          for (final (i, r) in items.indexed)
-            _option(
-              cinema
-                  ? '${r['quality']}  ·  Mirror ${items.take(i + 1).where((m) => m['quality'] == r['quality']).length}${mirrorTags(r)}'
-                  : (r['label'] as String? ?? 'Server ${i + 1}'),
-              r['magnet'] == magnet,
-              () { Navigator.pop(context); _useMirror(r); },
-              note: cinema ? sizeLabel(r['size_bytes'] as num) : null,
-            ),
-        ]));
-  }
-
   void _episodesSheet() {
     final list = (details?['episode_list'] as List<dynamic>?)?.cast<Json>() ?? const <Json>[];
     _sheet('Episodes', (context, set) => Column(children: [
@@ -985,19 +959,6 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               const SizedBox(height: 20),
               Row(mainAxisSize: MainAxisSize.min, children: [
                 PrimaryButton(label: 'Try again', icon: Icons.refresh_rounded, onTap: _retry),
-                if (cinema || !isMovie(widget.anime)) ...[
-                  const SizedBox(width: 12),
-                  Tappable(
-                    onTap: _mirrorSheet,
-                    child: Container(
-                      height: 48,
-                      padding: const EdgeInsets.symmetric(horizontal: 20),
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(color: field, borderRadius: BorderRadius.circular(12)),
-                      child: const Text('Other mirror', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
-                    ),
-                  ),
-                ],
               ]),
             ]),
           ),
@@ -1177,7 +1138,6 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                       if (!isMovie(widget.anime)) _labelButton(Icons.video_library_outlined, 'Episodes', _episodesSheet),
                       _labelButton(Icons.graphic_eq_rounded, 'Audio', _audioSheet),
                       _labelButton(Icons.subtitles_outlined, 'Subtitles', _subtitleSheet),
-                      if (cinema) _labelButton(Icons.swap_horiz_rounded, 'Source', _mirrorSheet),
                       if (nextEpisode != null) _labelButton(Icons.skip_next_rounded, 'Next Ep.', () => _goTo(nextEpisode!)),
                     ]),
                   ),

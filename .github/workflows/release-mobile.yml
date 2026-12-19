@@ -69,6 +69,8 @@ jobs:
           files: Kitsu Mobile/Kitsu_*.apk
 
   ios:
+    # iPhone builds are best effort for now: if this job fails, the Android release is still published.
+    continue-on-error: true
     runs-on: macos-latest
     defaults:
       run:

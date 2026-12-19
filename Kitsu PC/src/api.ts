@@ -78,6 +78,7 @@ const TECHNICAL = /error sending|https?:|url|os error|tcp|dns|tls|certificate|ti
 
 /** What the person sees: a short sentence about what happened and what to do, never the cause inside the program. */
 function plainMessage(kind: string, message: string): string {
+  if (/^Could not reach the (link|video)/i.test(message)) return "This video isn't available right now. Try again, or pick another source.";
   if (kind === "RateLimited") return "Too many requests right now. Wait a moment and try again.";
   if (!message || TECHNICAL.test(message) || /^Could not reach/i.test(message)) {
     return kind === "Network" ? "Can't connect right now. Check your internet and try again." : "Something went wrong. Please try again.";
