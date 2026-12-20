@@ -1,6 +1,6 @@
 import { SearchCenter } from "../components/SearchCenter";
 import { useEffect, useState } from "react";
-import { api } from "../api";
+import { api, cached } from "../api";
 import { Carousel, CarouselItem } from "../components/Carousel";
 import { Icon } from "../components/Icon";
 import { LastWatched } from "../components/LastWatched";
@@ -71,7 +71,7 @@ export function Cinema({ kind }: { kind: CinemaKind }) {
       {/* The current spotlight, blurred and faded out, fills the top of the page, as on Home. */}
       {backdrop && !browsing && (
         <div className="pointer-events-none absolute inset-x-0 top-0 h-[560px] overflow-hidden">
-          <img key={backdrop} src={backdrop} alt="" className="screen-in h-full w-full scale-125 object-cover opacity-40 blur-3xl" />
+          <img key={backdrop} src={cached(backdrop)!} alt="" className="screen-in h-full w-full scale-125 object-cover opacity-40 blur-3xl" />
           <div className="absolute inset-0 bg-gradient-to-b from-transparent to-bg" />
         </div>
       )}

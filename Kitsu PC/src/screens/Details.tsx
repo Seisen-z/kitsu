@@ -1,7 +1,8 @@
 import { Cover } from "../components/Cover";
+import { DownloadButton } from "../components/DownloadButton";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Fragment, useMemo, useState, type ReactNode } from "react";
-import { api, toCoreError } from "../api";
+import { api, cached, toCoreError } from "../api";
 import { EpisodeCard, EpisodeGrid } from "../components/EpisodeCard";
 import { PosterCard, PosterGrid } from "../components/PosterCard";
 import { savedMirror } from "../mirror";
@@ -147,7 +148,7 @@ export function Details({ id, episode }: { id: number; episode?: number }) {
   return (
     <div className="relative min-h-full">
       <div className="absolute inset-x-0 top-0 h-[280px]" style={s?.banner_url ? undefined : { background: heroGradient(s?.cover_color ?? null) }}>
-        {s?.banner_url && <img src={s.banner_url} alt="" className="h-full w-full object-cover" />}
+        {s?.banner_url && <img src={cached(s.banner_url)!} alt="" className="h-full w-full object-cover" />}
         <Grain />
         <div className="absolute inset-0 bg-gradient-to-t from-bg to-bg/40" />
       </div>
@@ -268,7 +269,8 @@ export function Details({ id, episode }: { id: number; episode?: number }) {
                       const p = byEpisode.get(e.number);
                       const upcoming = d.next_airing?.episode === e.number ? d.next_airing.airs_at : undefined;
                       return (
-                        <div key={e.number} className={e.aired ? "" : "pointer-events-none opacity-50"}>
+                        <div key={e.number} className={`relative ${e.aired ? "" : "pointer-events-none opacity-50"}`}>
+                          {e.aired && <DownloadButton anime={d.summary} episode={e.number} className="absolute right-2 top-2 z-10" />}
                           <EpisodeCard
                             anime={d.summary}
                             image={e.thumb_url}

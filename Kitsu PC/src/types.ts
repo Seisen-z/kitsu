@@ -21,6 +21,18 @@ export interface AnimeSummary {
   genres: string[];
 }
 
+export interface DownloadItem {
+  anime: AnimeSummary;
+  episode: number;
+  magnet: string;
+  state: "starting" | "downloading" | "done" | "failed";
+  /** 0 to 1. */
+  progress: number;
+  bytes: number;
+  total: number;
+  message: string | null;
+}
+
 export interface Airing {
   episode: number;
   airs_at: number;

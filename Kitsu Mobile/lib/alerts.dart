@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:workmanager/workmanager.dart';
 
 import 'core.dart';
+import 'playback.dart';
 import 'src/rust/frb_generated.dart';
 
 /// Tells you when an episode of a show on your Watching list comes out, even with the app closed.
@@ -50,6 +51,16 @@ Future<void> checkEpisodes() async {
     final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final last = int.tryParse(await ask('get_setting', {'key': 'notify_last'}) as String? ?? '') ?? now;
     final watching = {for (final e in (await ask('watchlist', {'status': 'Watching'})) as List<dynamic>) ((e as Map)['anime'] as Map)['id']};
+    // Shows with something already saved on the phone get their new episode saved too, when the person turned that on.
+    final auto = await ask('get_setting', {'key': 'auto_download'}) == 'on';
+    final saved = <dynamic>{};
+    if (auto) {
+      try {
+        for (final d in (await ask('download_list')) as List<dynamic>) {
+          saved.add(((d as Map)['anime'] as Map)['id']);
+        }
+      } catch (_) {}
+    }
     if (watching.isNotEmpty) {
       final seen = <String>{};
       for (var page = 1; page <= 5; page++) {
@@ -63,7 +74,9 @@ Future<void> checkEpisodes() async {
           if (at < oldest) oldest = at;
           final key = '${anime['id']}:${airing['episode']}';
           if (watching.contains(anime['id']) && at <= now && at > last && seen.add(key)) {
-            await _plugin.show(id: (anime['id'] as int) * 1000 + (airing['episode'] as int) % 1000, title: anime['title'] as String, body: 'Episode ${airing['episode']} is out now', notificationDetails: _details);
+            var body = 'Episode ${airing['episode']} is out now';
+            if (auto && saved.contains(anime['id']) && await _autoDownload(anime, airing['episode'] as int)) body += '. Saving it to your phone';
+            await _plugin.show(id: (anime['id'] as int) * 1000 + (airing['episode'] as int) % 1000, title: anime['title'] as String, body: body, notificationDetails: _details);
           }
         }
         if (oldest <= last) break;
@@ -72,6 +85,18 @@ Future<void> checkEpisodes() async {
     await ask('set_setting', {'key': 'notify_last', 'value': '$now'});
   } finally {
     _checking = false;
+  }
+}
+
+/// Starts saving a new episode. False when no source has it yet.
+Future<bool> _autoDownload(Map<String, dynamic> anime, int episode) async {
+  try {
+    final list = await findReleases(anime, episode);
+    if (list.isEmpty) return false;
+    await ask('download_start', {'anime': anime, 'episode': episode, 'magnet': list.first['magnet']});
+    return true;
+  } catch (_) {
+    return false;
   }
 }
 

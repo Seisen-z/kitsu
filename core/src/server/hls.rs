@@ -4,12 +4,12 @@
 
 use super::ServerState;
 use crate::hls::{fetch_with_edges, resolve_url};
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{header, Method, StatusCode};
 use axum::response::Response;
 use futures_util::TryStreamExt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -22,7 +22,17 @@ pub struct HlsSession {
     /// Token -> upstream absolute URL (and reverse map so repeated playlists reuse tokens).
     tokens: Mutex<(HashMap<String, String>, HashMap<String, String>)>,
     next_token: AtomicU64,
+    /// Segment token -> the token of the segment after it, so the next ones can be fetched ahead of the player.
+    following: Mutex<HashMap<String, String>>,
+    /// Segments already downloaded ahead of time: token -> (bytes, content type).
+    ahead: Mutex<HashMap<String, (Bytes, String)>>,
+    fetching: Mutex<HashSet<String>>,
 }
+
+/// How many segments are fetched ahead of the one the player asks for.
+const PREFETCH: usize = 6;
+/// The most prefetched segments held at once.
+const AHEAD_MAX: usize = 24;
 
 impl HlsSession {
     pub fn new(m3u8: String, referer: String, edges: Vec<String>) -> Self {
@@ -32,6 +42,9 @@ impl HlsSession {
             edges,
             tokens: Mutex::default(),
             next_token: AtomicU64::new(1),
+            following: Mutex::default(),
+            ahead: Mutex::default(),
+            fetching: Mutex::default(),
         }
     }
 
@@ -67,6 +80,7 @@ fn rewrite_playlist(text: &str, base_url: &str, stream_id: &str, session: &HlsSe
     };
 
     let mut out = Vec::new();
+    let mut previous: Option<String> = None;
     for line in text.lines() {
         let t = line.trim();
         if t.is_empty() {
@@ -74,7 +88,11 @@ fn rewrite_playlist(text: &str, base_url: &str, stream_id: &str, session: &HlsSe
         } else if t.starts_with('#') {
             out.push(rewrite_uri_attrs(line, &make_proxy));
         } else {
-            out.push(make_proxy(t));
+            let tok = session.register_url(resolve_url(base_url, t));
+            if let Some(prev) = previous.replace(tok.clone()) {
+                session.following.lock().unwrap_or_else(|e| e.into_inner()).insert(prev, tok.clone());
+            }
+            out.push(format!("/hls/{stream_id}/seg?k={tok}"));
         }
     }
     out.join("\n")
@@ -96,6 +114,41 @@ fn rewrite_uri_attrs(line: &str, make_proxy: &impl Fn(&str) -> String) -> String
     }
     out.push_str(rest);
     out
+}
+
+fn is_playlist_url(url: &str) -> bool {
+    url.split('?').next().unwrap_or(url).to_ascii_lowercase().ends_with(".m3u8")
+}
+
+/// Starts downloading the segments that follow `tok`, so the player finds them ready.
+fn prefetch(session: &Arc<HlsSession>, tok: &str) {
+    let mut at = tok.to_string();
+    for _ in 0..PREFETCH {
+        let Some(next) = session.following.lock().unwrap_or_else(|e| e.into_inner()).get(&at).cloned() else { return };
+        at = next.clone();
+        if session.ahead.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&next) {
+            continue;
+        }
+        if !session.fetching.lock().unwrap_or_else(|e| e.into_inner()).insert(next.clone()) {
+            continue;
+        }
+        let s = session.clone();
+        tokio::spawn(async move {
+            if let Some(url) = s.lookup(&next).filter(|u| !is_playlist_url(u)) {
+                if let Ok((res, _)) = fetch_with_edges(&url, &s.referer, &s.edges).await {
+                    let ctype = res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("video/mp2t").to_string();
+                    if let Ok(bytes) = res.bytes().await {
+                        let mut ahead = s.ahead.lock().unwrap_or_else(|e| e.into_inner());
+                        if ahead.len() >= AHEAD_MAX {
+                            ahead.clear();
+                        }
+                        ahead.insert(next.clone(), (bytes, ctype));
+                    }
+                }
+            }
+            s.fetching.lock().unwrap_or_else(|e| e.into_inner()).remove(&next);
+        });
+    }
 }
 
 pub(super) async fn serve_master(State(state): State<ServerState>, method: Method, Path(id): Path<String>) -> Response {
@@ -140,7 +193,22 @@ pub(super) async fn serve_seg(
     let Some(url) = tok.and_then(|t| session.lookup(t)) else {
         return status(StatusCode::NOT_FOUND);
     };
-    let is_m3u8 = url.split('?').next().unwrap_or(&url).to_ascii_lowercase().ends_with(".m3u8");
+    let is_m3u8 = is_playlist_url(&url);
+    if !is_m3u8 && method != Method::HEAD {
+        let ready = session.ahead.lock().unwrap_or_else(|e| e.into_inner()).remove(tok.unwrap_or(""));
+        if let Some((bytes, ctype)) = ready {
+            prefetch(&session, tok.unwrap_or(""));
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::CONTENT_TYPE, ctype)
+                .body(Body::from(bytes))
+                .expect("valid response");
+        }
+    }
+    if !is_m3u8 && method != Method::HEAD {
+        prefetch(&session, tok.unwrap_or(""));
+    }
     if method == Method::HEAD {
         return Response::builder()
             .status(StatusCode::OK)

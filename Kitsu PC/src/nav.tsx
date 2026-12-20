@@ -5,6 +5,7 @@ export type Route =
   | { name: "home" }
   | { name: "search"; query?: string }
   | { name: "watchlist" }
+  | { name: "downloads" }
   | { name: "movies" }
   | { name: "cinema"; kind: "Movie" | "Series" }
   | { name: "discover" }

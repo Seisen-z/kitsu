@@ -1,3 +1,4 @@
+import { cached } from "../api";
 import { Cover } from "./Cover";
 import { useEffect, useState } from "react";
 import { Button, Grain } from "./ui";
@@ -35,7 +36,7 @@ export function Spotlight({ items: all, onActive }: { items: AnimeSummary[]; onA
   return (
     <div className="grid h-[430px] grid-cols-[1fr_340px] gap-4">
       <div className="relative overflow-hidden rounded-xl border border-border-card" style={{ background: heroGradient(a.cover_color) }}>
-        {a.banner_url && <img key={a.id} src={a.banner_url} alt="" className="screen-in absolute inset-0 h-full w-full object-cover" />}
+        {a.banner_url && <img key={a.id} src={cached(a.banner_url)!} alt="" className="screen-in absolute inset-0 h-full w-full object-cover" />}
         <Grain />
         <div className="absolute inset-0 bg-gradient-to-t from-scrim/95 via-scrim/30 to-transparent to-80%" />
         <button onClick={open} aria-label={`Open ${a.title}`} className="absolute inset-0" />

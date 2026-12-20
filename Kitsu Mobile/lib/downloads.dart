@@ -11,6 +11,10 @@ class DownloadsState extends ChangeNotifier {
   Timer? _timer;
   bool _refreshing = false;
 
+  /// Episodes whose download was just tapped and is still being set up. They show a spinner at once.
+  final pending = <String>{};
+  bool isPending(Json anime, int episode) => pending.contains(key(anime, episode));
+
   static String key(Json anime, int episode) => '${anime['id']}:$episode';
 
   Json? find(Json anime, int episode) {
@@ -34,7 +38,7 @@ class DownloadsState extends ChangeNotifier {
     }
     final running = items.any((d) => d['state'] != 'done' && d['state'] != 'failed');
     if (running && _timer == null) {
-      _timer = Timer.periodic(const Duration(seconds: 2), (_) => refresh());
+      _timer = Timer.periodic(const Duration(seconds: 1), (_) => refresh());
     } else if (!running) {
       _timer?.cancel();
       _timer = null;
@@ -50,6 +54,17 @@ class DownloadsState extends ChangeNotifier {
     } catch (e) {
       return friendly(e);
     }
+  }
+
+  /// Marks an episode as starting right away, so the button reacts on the tap instead of after the lookup.
+  void begin(Json anime, int episode) {
+    pending.add(key(anime, episode));
+    notifyListeners();
+  }
+
+  void end(Json anime, int episode) {
+    pending.remove(key(anime, episode));
+    notifyListeners();
   }
 
   Future<void> remove(Json anime, int episode) async {

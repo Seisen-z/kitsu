@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { ALERTS_BLOCKED, allowAlerts, testAlert } from "../alerts";
 import { api, toCoreError } from "../api";
 import { CODEC_LABEL, CODECS, useCodec, type Codec } from "../codec";
+import { DownloadFolder } from "../components/DownloadFolder";
 import { Button, ErrorLine, Segmented } from "../components/ui";
 import type { CoreError } from "../types";
 import { UpdateButton, updateLabel, useAppVersion, useUpdateState } from "../updates";
@@ -56,6 +57,7 @@ export function Settings() {
   const [codec, setCodec] = useCodec();
   const [language, setLanguage] = useState("en");
   const [alerts, setAlerts] = useState(false);
+  const [autoDl, setAutoDl] = useState(false);
   const [startup, setStartup] = useState(false);
   const [startMinimized, setStartMinimized] = useState(false);
   const [closeToTray, setCloseToTray] = useState(false);
@@ -68,6 +70,7 @@ export function Settings() {
     api.getSetting("subtitle_language").then((v) => v && setLanguage(v), () => {});
     api.getSetting("discord_presence").then((v) => setDiscord(v !== "off"), () => {});
     api.getSetting("notify_episodes").then((v) => setAlerts(v === "on"), () => {});
+    api.getSetting("auto_download").then((v) => setAutoDl(v === "on"), () => {});
     isEnabled().then(setStartup, () => {});
     api.getSetting("start_minimized").then((v) => setStartMinimized(v === "on"), () => {});
     api.getSetting("close_to_tray").then((v) => setCloseToTray(v === "on"), () => {});
@@ -217,9 +220,23 @@ export function Settings() {
             }
           />
         </Row>
+        <Row title="Download new episodes" hint="When a new episode comes out for a show you already downloaded, Kitsu saves it right away. Needs episode alerts on.">
+          <Toggle
+            label="Download new episodes"
+            on={autoDl}
+            onChange={(v) => void run(async () => { await api.setSetting("auto_download", v ? "on" : "off"); setAutoDl(v); return v ? "New episodes will download automatically" : "Automatic downloads are off"; })}
+          />
+        </Row>
         <Row title="Try it" hint="Sends a sample alert now.">
           <Button variant="secondary" onClick={() => void run(async () => { if (!(await allowAlerts())) return ALERTS_BLOCKED; testAlert(); return "Test alert sent. If you do not see it, check your system notification settings."; })}>Send test</Button>
         </Row>
+      </Section>
+
+      <Section title="Downloads">
+        <div className="px-5 py-4">
+          <div className="mb-2 text-body-l font-semibold">Download location</div>
+          <DownloadFolder />
+        </div>
       </Section>
 
       <Section title="Sharing">

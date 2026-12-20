@@ -1,3 +1,4 @@
+import { cached } from "../api";
 interface Props {
   /** What is happening now, such as "Connecting". */
   label: string;
@@ -18,7 +19,7 @@ interface Props {
 export function LogoLoader({ label, step, title, subtitle, image, note, onCancel }: Props) {
   return (
     <div className="absolute inset-0 flex flex-col items-center justify-center overflow-hidden bg-bg" role="status" aria-label={label}>
-      {image && <img src={image} alt="" className="absolute inset-0 h-full w-full scale-110 object-cover opacity-20" />}
+      {image && <img src={cached(image)!} alt="" className="absolute inset-0 h-full w-full scale-110 object-cover opacity-20" />}
       <div className="absolute inset-0 bg-gradient-to-b from-bg/40 via-bg/70 to-bg" />
 
       <div className="relative h-12 w-12 animate-spin rounded-full border-[3px] border-track border-t-accent" />

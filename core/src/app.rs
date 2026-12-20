@@ -107,6 +107,10 @@ impl App {
                 self.playback.download_remove(arg(&args, "anime_id")?, arg(&args, "episode")?).await;
                 Ok(Value::Null)
             }
+            "download_qualities" => json(self.playback.download_qualities(&arg::<String>(&args, "input")?).await),
+            "image_base" => json(self.playback.image_base()),
+            "download_folder" => json(self.playback.download_folder()),
+            "set_download_folder" => json(self.playback.set_download_folder(&arg::<String>(&args, "path")?)?),
             "download_bytes" => json(self.playback.download_bytes()),
             "storage_bytes" => json(self.playback.storage_bytes().await),
             "clear_storage" => json(self.playback.clear_storage().await),

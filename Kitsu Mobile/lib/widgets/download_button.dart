@@ -20,33 +20,69 @@ class DownloadButton extends StatelessWidget {
   final bool boxed;
 
   Future<void> _tap(BuildContext context, Json? d) async {
-    final messenger = ScaffoldMessenger.of(context);
     if (d != null && d['state'] != 'failed') {
       Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const DownloadsScreen()));
       return;
     }
-    messenger.hideCurrentSnackBar();
+    if (downloads.isPending(anime, episode)) return;
+    final what = isMovie(anime) ? '${anime['title']}' : episodeLabel(episode, cinema: isCinema(anime));
     String? magnet;
     if (!isCinema(anime)) {
+      // The button spins at once and the lookup runs behind it, so a tap never feels dead.
+      downloads.begin(anime, episode);
+      showToast(context, 'Starting $what', icon: Icons.download_rounded, duration: const Duration(seconds: 2));
       try {
         final list = await findReleases(anime, episode);
         if (list.isEmpty) {
-          messenger.showSnackBar(const SnackBar(content: Text('No stream found for this episode yet.')));
+          if (context.mounted) showToast(context, 'No stream found for this episode yet.', error: true);
+          downloads.end(anime, episode);
           return;
         }
         magnet = list.first['magnet'] as String;
+        // Streams hold several qualities. Ask which one to save when there is a choice.
+        final heights = ((await ask('download_qualities', {'input': magnet}).catchError((_) => <dynamic>[])) as List<dynamic>).cast<int>();
+        if (heights.length > 1 && context.mounted) {
+          final h = await _pickQuality(context, heights);
+          if (h == null) {
+            downloads.end(anime, episode);
+            return;
+          }
+          if (h > 0) magnet = '$magnet#q=$h';
+        }
       } catch (e) {
-        messenger.showSnackBar(SnackBar(content: Text(friendly(e))));
+        if (context.mounted) showToast(context, friendly(e), error: true);
+        downloads.end(anime, episode);
         return;
       }
     } else {
       magnet = await _pickMirror(context);
       if (magnet == null) return;
     }
+    downloads.begin(anime, episode);
     if (d != null) await downloads.remove(anime, episode);
     final problem = await downloads.start(anime, episode, magnet);
-    messenger.showSnackBar(SnackBar(content: Text(problem ?? 'Downloading ${isMovie(anime) ? anime['title'] : episodeLabel(episode, cinema: isCinema(anime))}')));
+    downloads.end(anime, episode);
+    if (context.mounted) showToast(context, problem ?? 'Downloading $what', error: problem != null, icon: problem == null ? Icons.download_rounded : null);
   }
+
+  /// Asks which picture quality to save. Returns the height, 0 for the best one, or null when dismissed.
+  Future<int?> _pickQuality(BuildContext context, List<int> heights) => showModalBottomSheet<int>(
+        context: context,
+        backgroundColor: surface,
+        shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(16))),
+        builder: (sheet) => SafeArea(
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Padding(padding: EdgeInsets.fromLTRB(20, 18, 20, 4), child: Text('Download quality', style: sectionStyle)),
+            const Padding(padding: EdgeInsets.fromLTRB(20, 0, 20, 8), child: Text('Higher quality looks sharper and takes more space.', style: TextStyle(color: muted, fontSize: 13))),
+            for (final entry in [(0, 'Best available (${heights.first}p)'), for (final h in heights) (h, '${h}p')])
+              Tappable(
+                onTap: () => Navigator.of(sheet).pop(entry.$1),
+                child: Padding(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14), child: Text(entry.$2, style: const TextStyle(fontSize: 16))),
+              ),
+            const SizedBox(height: 12),
+          ]),
+        ),
+      );
 
   /// Lists the mirrors with their sizes, so the viewer chooses what to download. Returns the magnet, or null.
   Future<String?> _pickMirror(BuildContext context) {
@@ -110,7 +146,9 @@ class DownloadButton extends StatelessWidget {
           final d = downloads.find(anime, episode);
           final state = d?['state'] as String?;
           final Widget icon;
-          if (state == 'done') {
+          if (d == null && downloads.isPending(anime, episode)) {
+            icon = const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.5, color: accent));
+          } else if (state == 'done') {
             icon = const Icon(Icons.download_done_rounded, color: accent, size: 24);
           } else if (state == 'failed') {
             icon = const Icon(Icons.error_outline_rounded, color: accent, size: 24);

@@ -31,3 +31,17 @@ String friendly(Object error) {
 
 /// Opens the core's storage. Called once at start.
 Future<void> startCore(String dataDir) => core.start(dataDir: dataDir);
+
+String? _imageBase;
+
+/// Asks the core where pictures are cached. Called once after the core starts.
+Future<void> loadImageBase() async {
+  try {
+    _imageBase = await ask('image_base') as String;
+  } catch (_) {
+    _imageBase = null;
+  }
+}
+
+/// A picture address that goes through the core's disk cache: fetched once, then instant on every visit.
+String cachedImage(String url) => _imageBase == null || !url.startsWith('http') ? url : '$_imageBase?u=${Uri.encodeQueryComponent(url)}';

@@ -54,7 +54,9 @@ pub struct Playback {
 impl Playback {
     pub async fn start(db: SharedDb, download_dir: PathBuf) -> Result<Self> {
         let saved = download_dir.with_file_name("saved");
-        Ok(Self { downloads: crate::downloads::Downloads::new(db.clone(), saved), server: StreamServer::start().await?, torrents: OnceCell::new(), download_dir, db, scans: Mutex::default(), titles: Mutex::default(), listings: Mutex::default(), hls_subs: Mutex::default(), downloaded: Mutex::default(), stream_video: Mutex::default(), video_users: Arc::default() })
+        let server = StreamServer::start().await?;
+        server.set_image_dir(download_dir.with_file_name("images"));
+        Ok(Self { downloads: crate::downloads::Downloads::new(db.clone(), saved), server, torrents: OnceCell::new(), download_dir, db, scans: Mutex::default(), titles: Mutex::default(), listings: Mutex::default(), hls_subs: Mutex::default(), downloaded: Mutex::default(), stream_video: Mutex::default(), video_users: Arc::default() })
     }
 
     /// Opens a pasted magnet, HLS embed, or URL for one episode. The torrent engine starts only for magnets.
@@ -63,7 +65,9 @@ impl Playback {
             Link::Url(url) => {
                 // A video saved to the phone plays from there, with no internet.
                 if let Some(source) = self.saved_copy_for_key(crate::downloads::file_key(input)).await {
-                    self.server.add(Arc::new(source))
+                    let entry = self.server.add(Arc::new(source));
+                    self.attach_saved_subtitles(&entry.id, crate::downloads::file_key(input));
+                    entry
                 } else {
                     match HttpSource::open_or_hls(&url).await? {
                         HttpOpen::Direct(src) => self.server.add(Arc::new(src)),
@@ -76,7 +80,10 @@ impl Playback {
             }
             Link::HlsDirect { url, referer } => {
                 if let Some(source) = self.saved_copy_for_key(crate::stremio_http::local_key(input)).await {
-                    self.server.add(Arc::new(source))
+                    let entry = self.server.add(Arc::new(source));
+                    let entry = self.wrap_saved_ts(entry, crate::stremio_http::local_key(input)).await;
+                    self.attach_saved_subtitles(&entry.id, crate::stremio_http::local_key(input));
+                    entry
                 } else {
                     let session = crate::server::HlsSession::new(url, referer.unwrap_or_default(), Vec::new());
                     self.server.add_hls(session)
@@ -84,7 +91,10 @@ impl Playback {
             }
             Link::Hls(embed_url) => {
                 if let Some(source) = self.saved_copy_for_key(crate::hls::local_key(input)).await {
-                    self.server.add(Arc::new(source))
+                    let entry = self.server.add(Arc::new(source));
+                    let entry = self.wrap_saved_ts(entry, crate::hls::local_key(input)).await;
+                    self.attach_saved_subtitles(&entry.id, crate::hls::local_key(input));
+                    entry
                 } else {
                     let resolved = crate::hls::resolve_embed(&embed_url).await?;
                     let session = crate::server::HlsSession::new(resolved.m3u8, resolved.referer, resolved.edges);
@@ -98,7 +108,9 @@ impl Playback {
             Link::Magnet(magnet) => {
                 if let Some(source) = self.saved_copy(&magnet).await {
                     // Watched and saved before: play the file from disk, with no torrent to start.
-                    self.server.add(Arc::new(source))
+                    let entry = self.server.add(Arc::new(source));
+                    self.attach_saved_subtitles(&entry.id, crate::torrent::local_key(&magnet));
+                    entry
                 } else {
                     let engine = self.torrents.get_or_try_init(|| TorrentEngine::start(&self.download_dir)).await?;
                     let source = engine.add_magnet(&magnet).await?;
@@ -121,6 +133,50 @@ impl Playback {
     /// The saved file of a video that was downloaded in full earlier, when it is still there.
     async fn saved_copy(&self, magnet: &str) -> Option<crate::server::FileSource> {
         self.saved_copy_for_key(crate::torrent::local_key(magnet)).await
+    }
+
+    /// A saved stream download is one long .ts file, which players cannot open as it is. When its playlist was saved
+    /// with it, the video plays through that playlist instead.
+    async fn wrap_saved_ts(&self, entry: StreamEntry, key: Option<String>) -> StreamEntry {
+        let path = key.and_then(|k| self.db.lock().unwrap_or_else(|e| e.into_inner()).setting(&k).ok().flatten()).and_then(|s| s.split_once('|').map(|(_, p)| PathBuf::from(p)));
+        let Some(path) = path.filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ts")) else { return entry };
+        match tokio::fs::read_to_string(path.with_extension("ts.m3u8")).await {
+            Ok(playlist) => self.server.add_vod(entry, &playlist),
+            Err(_) => {
+                // Saved before playlists were kept: one segment over the whole file, with its length read from the video.
+                let len = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
+                if len == 0 {
+                    return entry;
+                }
+                // Split where the original segments began, so the player starts on the first one at once.
+                let scan = path.clone();
+                let cuts = tokio::task::spawn_blocking(move || crate::downloads::ts_cuts(&scan)).await.unwrap_or_else(|_| vec![0]);
+                let lens: Vec<u64> = cuts.iter().enumerate().map(|(i, c)| cuts.get(i + 1).copied().unwrap_or(len) - c).collect();
+                // The total length comes from the file when ffprobe is there, otherwise six seconds a segment.
+                let secs = match tokio::time::timeout(std::time::Duration::from_secs(4), crate::server::transcode::duration(&entry.url)).await {
+                    Ok(Some(d)) => d,
+                    _ => lens.len() as f64 * 6.0,
+                };
+                let durations: Vec<f64> = lens.iter().map(|l| secs * *l as f64 / len as f64).collect();
+                let playlist = crate::downloads::vod_playlist(&lens, &durations);
+                // Kept, so the next play does not scan again.
+                let _ = tokio::fs::write(path.with_extension("ts.m3u8"), &playlist).await;
+                self.server.add_vod(entry, &playlist)
+            }
+        }
+    }
+
+    /// Subtitle tracks saved with a download are offered again when it plays from disk, with no internet.
+    fn attach_saved_subtitles(&self, stream_id: &str, key: Option<String>) {
+        let Some(key) = key else { return };
+        let path = self.db.lock().unwrap_or_else(|e| e.into_inner()).setting(&key).ok().flatten().and_then(|s| s.split_once('|').map(|(_, p)| PathBuf::from(p)));
+        let mut subs = path.map(|p| crate::downloads::saved_subtitles(&p)).unwrap_or_default();
+        if subs.is_empty() {
+            subs = self.downloads.saved_lookup_subtitles(&key);
+        }
+        if !subs.is_empty() {
+            self.hls_subs.lock().unwrap_or_else(|e| e.into_inner()).insert(stream_id.to_string(), subs);
+        }
     }
 
     async fn saved_copy_for_key(&self, key: Option<String>) -> Option<crate::server::FileSource> {
@@ -220,15 +276,7 @@ impl Playback {
         }
         let title = self.titles.lock().unwrap_or_else(|e| e.into_inner()).get(stream_id).cloned();
         let Some((id, number, release)) = title else { return Vec::new() };
-        let (season, episode) = split_episode(number);
-        // The movie addon the app streams from also lists subtitles. OpenSubtitles is the backup when it has none.
-        let mut found = Vec::new();
-        if let Some(base) = crate::stremio_http::parse_addon_urls(crate::consumet::default_cinema_addon()).first() {
-            found = opensubs::list_at(&format!("{base}/subtitles"), &imdb_id(id), season, episode, release.as_deref(), std::time::Duration::from_secs(50)).await.unwrap_or_default();
-        }
-        if found.is_empty() {
-            found = opensubs::list(&imdb_id(id), season, episode, release.as_deref()).await.unwrap_or_default();
-        }
+        let found = lookup_outside(id, number, release.as_deref()).await;
         self.listings.lock().unwrap_or_else(|e| e.into_inner()).insert(stream_id.to_string(), found.clone());
         found
     }
@@ -320,6 +368,11 @@ impl Playback {
         }
     }
 
+    /// The address pictures are loaded from: `<base>/img?u=<encoded picture address>`. Pictures are kept on disk.
+    pub fn image_base(&self) -> String {
+        format!("http://127.0.0.1:{}/img", self.server.port())
+    }
+
     /// Registers a one-shot local callback token for hidden WebView stream sniffing.
     pub fn register_sniff(&self) -> (u16, String, tokio::sync::oneshot::Receiver<(String, String)>) {
         let (token, rx) = self.server.register_sniff();
@@ -357,6 +410,16 @@ impl Playback {
         self.downloads.start(engine, anime, episode, magnet.to_string())
     }
 
+    /// The picture heights a stream can be saved in, tallest first. Empty when the source has one quality only.
+    pub async fn download_qualities(&self, input: &str) -> Vec<u32> {
+        let Some(embed) = input.trim().strip_prefix("hls://") else { return Vec::new() };
+        let embed = embed.split("#q=").next().unwrap_or(embed);
+        let Ok(resolved) = crate::hls::resolve_embed(embed).await else { return Vec::new() };
+        let Ok((res, _)) = crate::hls::fetch_with_edges(&resolved.m3u8, &resolved.referer, &resolved.edges).await else { return Vec::new() };
+        let Ok(text) = res.text().await else { return Vec::new() };
+        crate::hls::variant_heights(&text)
+    }
+
     /// All downloads with their progress. Resumes unfinished ones after a restart.
     pub async fn download_list(&self) -> Vec<serde_json::Value> {
         let engine = if self.downloads.unfinished_torrents() { self.torrents.get_or_try_init(|| TorrentEngine::start(&self.download_dir)).await.ok().cloned() } else { self.torrents.get().cloned() };
@@ -365,6 +428,16 @@ impl Playback {
 
     pub async fn download_remove(&self, anime_id: u64, episode: u32) {
         self.downloads.remove(self.torrents.get().cloned(), anime_id, episode).await;
+    }
+
+    /// The folder new downloads are saved in.
+    pub fn download_folder(&self) -> String {
+        self.downloads.folder().to_string_lossy().into_owned()
+    }
+
+    /// Changes the folder new downloads are saved in. Empty goes back to the built-in one. Returns the folder in use.
+    pub fn set_download_folder(&self, path: &str) -> Result<String> {
+        Ok(self.downloads.set_folder(path)?.to_string_lossy().into_owned())
     }
 
     /// Bytes used by downloads kept on purpose.
@@ -494,8 +567,21 @@ mod tests {
     }
 }
 
+/// Outside subtitle files for a movie or episode: the movie addon first, OpenSubtitles when it has none.
+pub(crate) async fn lookup_outside(id: u32, number: u32, release: Option<&str>) -> Vec<Listing> {
+    let (season, episode) = split_episode(number);
+    let mut found = Vec::new();
+    if let Some(base) = crate::stremio_http::parse_addon_urls(crate::consumet::default_cinema_addon()).first() {
+        found = opensubs::list_at(&format!("{base}/subtitles"), &imdb_id(id), season, episode, release, std::time::Duration::from_secs(50)).await.unwrap_or_default();
+    }
+    if found.is_empty() {
+        found = opensubs::list(&imdb_id(id), season, episode, release).await.unwrap_or_default();
+    }
+    found
+}
+
 /// The release name in a magnet link (`dn=`), used to pick subtitles made for the same release.
-fn release_name(input: &str) -> Option<String> {
+pub(crate) fn release_name(input: &str) -> Option<String> {
     let query = input.strip_prefix("magnet:?")?;
     let raw = query.split('&').find_map(|p| p.strip_prefix("dn="))?;
     let mut bytes = Vec::with_capacity(raw.len());

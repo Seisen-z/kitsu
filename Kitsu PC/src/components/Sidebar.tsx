@@ -15,6 +15,7 @@ const MAIN: Item[] = [
   { route: { name: "latest" }, label: "Latest Episodes", icon: "clock" },
   { route: { name: "schedule" }, label: "Schedule", icon: "calendar" },
   { route: { name: "watchlist" }, label: "Watchlist", icon: "bookmark" },
+  { route: { name: "downloads" }, label: "Downloads", icon: "download" },
 ];
 
 const CINEMA: Item[] = [

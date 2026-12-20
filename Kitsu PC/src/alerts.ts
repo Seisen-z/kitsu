@@ -1,7 +1,23 @@
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { useEffect } from "react";
 import { api } from "./api";
+import { startDownload } from "./downloads";
 import type { AiringItem } from "./types";
+
+export interface InAppAlert { id: number; title: string; body: string; animeId?: number; episode?: number }
+const ALERT_EVENT = "kitsu-alert";
+let alertId = 0;
+
+/** Tells the person in both places: a Windows notification, and a card inside the app. */
+export function announce(title: string, body: string, animeId?: number, episode?: number) {
+  sendNotification({ title, body });
+  window.dispatchEvent(new CustomEvent<InAppAlert>(ALERT_EVENT, { detail: { id: ++alertId, title, body, animeId, episode } }));
+}
+export const onAlert = (fn: (a: InAppAlert) => void) => {
+  const h = (e: Event) => fn((e as CustomEvent<InAppAlert>).detail);
+  window.addEventListener(ALERT_EVENT, h);
+  return () => window.removeEventListener(ALERT_EVENT, h);
+};
 
 const SETTING = "notify_episodes";
 const CHECK_EVERY_MS = 60_000;
@@ -14,7 +30,7 @@ export async function allowAlerts(): Promise<boolean> {
 }
 
 export function testAlert() {
-  sendNotification({ title: "Kitsu", body: "Alerts are on. You will be told when a new episode is out." });
+  announce("Kitsu", "Alerts are on. You will be told when a new episode is out.");
 }
 
 export const ALERTS_BLOCKED = "Alerts are blocked. Allow notifications in your system settings, and check that Do not disturb is off.";
@@ -39,7 +55,13 @@ export function useEpisodeAlerts() {
         const out = schedule.filter((s) => watching.has(s.anime.id) && s.airing.airs_at * 1000 <= now && s.airing.airs_at * 1000 > last);
         last = now;
         if (!live) return;
-        for (const s of out) sendNotification({ title: s.anime.title, body: `Episode ${s.airing.episode} is out now` });
+        const auto = (await api.getSetting("auto_download")) === "on";
+        const saved = auto ? new Set((await api.downloadList()).map((d) => d.anime.id)) : new Set<number>();
+        for (const s of out) {
+          const grab = auto && saved.has(s.anime.id);
+          announce(s.anime.title, `Episode ${s.airing.episode} is out now${grab ? ". Saving it to this PC" : ""}`, s.anime.id, s.airing.episode);
+          if (grab) void startDownload(s.anime, s.airing.episode);
+        }
       } catch { /* try again at the next check */ }
     };
 

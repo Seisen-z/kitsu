@@ -39,6 +39,8 @@ const PATHS = {
   keyboard: <><rect x="3" y="6" width="18" height="12" rx="2" /><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10" /></>,
   pip: <><rect x="3" y="5" width="18" height="14" rx="2" /><rect x="12" y="12" width="6" height="4" rx="1" /></>,
   stats: <path d="M3 12h4l3-7 4 14 3-7h4" />,
+  download: <><path d="M12 4v11M7 11l5 5 5-5" /><path d="M5 20h14" /></>,
+  trash: <><path d="M4 7h16M10 11v6M14 11v6" /><path d="M6 7l1 13h10l1-13M9 7V4h6v3" /></>,
   check: <path d="M5 12.5l4.5 4.5L19 7.5" />,
 } as const;
 

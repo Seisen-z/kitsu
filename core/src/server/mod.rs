@@ -1,6 +1,7 @@
 //! Local HTTP server. The player always plays `http://127.0.0.1:<port>/stream/<id>`.
 
 pub mod hls;
+mod image;
 mod http_source;
 mod range;
 mod source;
@@ -37,6 +38,10 @@ pub(crate) struct ServerState {
     pub(crate) hls: hls::HlsRegistry,
     pub(crate) sniffs: SniffRegistry,
     pub(crate) port: u16,
+    /// Where pictures are kept on disk. None keeps them in memory only for the moment (no caching).
+    pub(crate) images: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// Ready-made playlists by stream id, for saved videos that play through an HLS playlist.
+    pub(crate) playlists: Arc<Mutex<HashMap<String, String>>>,
 }
 
 /// A source the server is serving.
@@ -52,6 +57,8 @@ pub struct StreamServer {
     registry: Registry,
     hls: hls::HlsRegistry,
     sniffs: SniffRegistry,
+    images: Arc<Mutex<Option<std::path::PathBuf>>>,
+    playlists: Arc<Mutex<HashMap<String, String>>>,
     task: JoinHandle<()>,
 }
 
@@ -67,18 +74,22 @@ impl StreamServer {
         let registry = Registry::default();
         let hls = hls::HlsRegistry::default();
         let sniffs = SniffRegistry::default();
-        let state = ServerState { registry: registry.clone(), hls: hls.clone(), sniffs: sniffs.clone(), port: addr.port() };
+        let images: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::default();
+        let playlists: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+        let state = ServerState { registry: registry.clone(), hls: hls.clone(), sniffs: sniffs.clone(), port: addr.port(), images: images.clone(), playlists: playlists.clone() };
         let app = Router::new()
             .route("/stream/{id}", get(serve))
             .route("/audio/{id}", get(transcode::serve))
             .route("/hls/{id}/master.m3u8", get(hls::serve_master))
             .route("/hls/{id}/seg", get(hls::serve_seg))
             .route("/sniff/{token}", get(serve_sniff))
+            .route("/img", get(image::serve))
+            .route("/vod/{id}/index.m3u8", get(serve_vod))
             .with_state(state);
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Ok(Self { addr, registry, hls, sniffs, task })
+        Ok(Self { addr, registry, hls, sniffs, images, playlists, task })
     }
 
     pub fn register_sniff(&self) -> (String, tokio::sync::oneshot::Receiver<(String, String)>) {
@@ -98,6 +109,11 @@ impl StreamServer {
         }
     }
 
+    /// Keeps fetched pictures in this folder.
+    pub fn set_image_dir(&self, dir: std::path::PathBuf) {
+        *self.images.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+    }
+
     pub fn port(&self) -> u16 {
         self.addr.port()
     }
@@ -106,6 +122,13 @@ impl StreamServer {
         let id = new_id();
         self.registry.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), source);
         StreamEntry { url: format!("http://127.0.0.1:{}/stream/{id}", self.addr.port()), id }
+    }
+
+    /// Plays a saved video through a playlist of byte ranges into it. `playlist` holds `{URL}` where the file's address goes.
+    pub fn add_vod(&self, entry: StreamEntry, playlist: &str) -> StreamEntry {
+        let text = playlist.replace("{URL}", &entry.url);
+        self.playlists.lock().unwrap_or_else(|e| e.into_inner()).insert(entry.id.clone(), text);
+        StreamEntry { url: format!("http://127.0.0.1:{}/vod/{}/index.m3u8", self.addr.port(), entry.id), id: entry.id }
     }
 
     pub fn add_hls(&self, session: HlsSession) -> StreamEntry {
@@ -125,6 +148,7 @@ impl StreamServer {
     pub fn remove(&self, id: &str) {
         self.registry.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
         self.hls.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        self.playlists.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
     }
 }
 
@@ -163,6 +187,17 @@ fn decode_query_val(raw: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+async fn serve_vod(State(state): State<ServerState>, Path(id): Path<String>) -> Response {
+    let text = state.playlists.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned();
+    let Some(text) = text else { return status(StatusCode::NOT_FOUND) };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+        .body(Body::from(text))
+        .expect("valid response")
 }
 
 async fn serve_sniff(State(state): State<ServerState>, Path(token): Path<String>, RawQuery(query): RawQuery) -> Response {

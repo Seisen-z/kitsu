@@ -23,13 +23,14 @@ interface Props {
 /** A 16:9 card for an episode. */
 export function EpisodeCard({ anime, image, badge, label, title, progress, current, onOpen }: Props) {
   const src = image ?? anime.banner_url ?? anime.cover_url;
+  const fallback = anime.banner_url ?? anime.cover_url;
   return (
     <button
       onClick={onOpen}
       className="block w-full min-w-0 text-left transition duration-fast ease-snap hover:opacity-85 active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
     >
       <div className="relative aspect-video overflow-hidden rounded-m" style={{ background: posterGradient(anime) }}>
-        <Cover src={src} title={anime.title} className="absolute inset-0 h-full w-full object-cover" />
+        <Cover src={src} fallback={fallback} title={anime.title} className="absolute inset-0 h-full w-full object-cover" />
         <Grain />
         <div className="absolute inset-0 bg-gradient-to-t from-scrim/60 to-transparent to-45%" />
         {badge && (

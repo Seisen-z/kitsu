@@ -69,9 +69,15 @@ struct Active {
     error: Option<String>,
 }
 
+/// The setting that holds the folder the user picked for new downloads.
+const FOLDER_SETTING: &str = "download_folder";
+
 pub struct Downloads {
     db: SharedDb,
-    folder: PathBuf,
+    /// Where new downloads are saved. Videos saved earlier keep playing from where they are.
+    folder: Mutex<PathBuf>,
+    /// The built-in folder, still looked in for what was saved there.
+    default_folder: PathBuf,
     active: Arc<Mutex<HashMap<String, Active>>>,
     next_gen: AtomicU64,
 }
@@ -82,7 +88,37 @@ fn key_of(anime: &Value, episode: u32) -> Option<String> {
 
 impl Downloads {
     pub fn new(db: SharedDb, folder: PathBuf) -> Self {
-        Self { db, folder, active: Arc::default(), next_gen: AtomicU64::new(1) }
+        let chosen = db.lock().unwrap_or_else(|e| e.into_inner()).setting(FOLDER_SETTING).ok().flatten().filter(|p| !p.trim().is_empty()).map(PathBuf::from);
+        Self { db, folder: Mutex::new(chosen.unwrap_or_else(|| folder.clone())), default_folder: folder, active: Arc::default(), next_gen: AtomicU64::new(1) }
+    }
+
+    /// Where new downloads are saved.
+    pub fn folder(&self) -> PathBuf {
+        self.folder.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Picks the folder for new downloads. An empty path goes back to the built-in folder.
+    /// The folder is made and tried with a small file first, so a bad choice is refused now and not mid-download.
+    pub fn set_folder(&self, path: &str) -> Result<PathBuf> {
+        let path = path.trim();
+        let chosen = if path.is_empty() { self.default_folder.clone() } else { PathBuf::from(path) };
+        if !chosen.is_absolute() {
+            return Err(CoreError::new(ErrorKind::Invalid, "Pick a full folder path"));
+        }
+        std::fs::create_dir_all(&chosen).map_err(|e| CoreError::new(ErrorKind::Storage, format!("Could not use that folder: {e}")))?;
+        let probe = chosen.join(".kitsu-write-test");
+        std::fs::write(&probe, b"ok").map_err(|e| CoreError::new(ErrorKind::Storage, format!("Kitsu cannot save to that folder: {e}")))?;
+        let _ = std::fs::remove_file(&probe);
+        let stored = if path.is_empty() { String::new() } else { chosen.to_string_lossy().into_owned() };
+        self.db.lock().unwrap_or_else(|e| e.into_inner()).set_setting(FOLDER_SETTING, &stored)?;
+        *self.folder.lock().unwrap_or_else(|e| e.into_inner()) = chosen.clone();
+        Ok(chosen)
+    }
+
+    /// The folders a saved file's side files may be in: the current one, then the built-in one.
+    fn folders(&self) -> Vec<PathBuf> {
+        let now = self.folder();
+        if now == self.default_folder { vec![now] } else { vec![now, self.default_folder.clone()] }
     }
 
     fn read(&self) -> Vec<Entry> {
@@ -113,6 +149,7 @@ impl Downloads {
         if storage_key(&magnet).is_none() {
             return Err(CoreError::new(ErrorKind::Invalid, "Only magnet or HLS sources can be downloaded"));
         }
+        let entry_magnet = magnet.clone();
         let mut list = self.read();
         if let Some(found) = list.iter_mut().find(|e| key_of(&e.anime, e.episode).as_deref() == Some(&key)) {
             // Asking again after a failure or a different mirror starts it over.
@@ -135,6 +172,11 @@ impl Downloads {
                 });
             }
         }
+        if let Some((id, _)) = key.split_once(':').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b))) {
+            if crate::cinema::is_cinema(id) {
+                tokio::spawn(save_cinema_subtitles(id, episode, entry_magnet, self.folder()));
+            }
+        }
         self.spawn(engine, key);
         Ok(())
     }
@@ -142,7 +184,14 @@ impl Downloads {
     /// Starts the job for one entry unless it is already running.
     fn spawn(&self, engine: Option<TorrentEngine>, key: String) {
         let Some(entry) = self.read().into_iter().find(|e| key_of(&e.anime, e.episode).as_deref() == Some(&key) && !e.done) else { return };
+        let mut want_quality: Option<u32> = None;
         let hls_target = if let Some(embed) = entry.magnet.trim().strip_prefix("hls://") {
+            // "#q=720" on the end is the picture height the viewer picked. It is not part of the address.
+            let (embed, want) = match embed.split_once("#q=") {
+                Some((e, q)) => (e, q.parse::<u32>().ok()),
+                None => (embed, None),
+            };
+            want_quality = want;
             Some(HlsDownloadTarget::Embed(embed.to_string()))
         } else if file_key(&entry.magnet).is_some() {
             Some(HlsDownloadTarget::File(entry.magnet.trim().to_string()))
@@ -166,10 +215,10 @@ impl Downloads {
                 active.insert(key.clone(), Active { generation: gen_id, source: None, hls: Some(job.clone()), error: None });
             }
             let active = self.active.clone();
-            let folder = self.folder.clone();
+            let folder = self.folder();
             let file_hash = storage_key(&entry.magnet).unwrap_or_else(|| key.replace(':', "_")).replace(':', "_");
             tokio::spawn(async move {
-                let res = download_hls_to_disk(target, &folder, &file_hash, &job).await;
+                let res = download_hls_to_disk(target, &folder, &file_hash, &job, want_quality).await;
                 let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(slot) = active.get_mut(&key) {
                     if slot.generation == gen_id {
@@ -192,7 +241,7 @@ impl Downloads {
             active.insert(key.clone(), Active { generation: gen_id, source: None, hls: None, error: None });
         }
         let active = self.active.clone();
-        let folder = self.folder.clone();
+        let folder = self.folder();
         tokio::spawn(async move {
             let result = engine.add_magnet_to(&entry.magnet, Some(&folder)).await;
             let stale_torrent = {
@@ -311,10 +360,20 @@ impl Downloads {
         if let Some(k) = storage_key(&entry.magnet) {
             let saved = self.db.lock().unwrap_or_else(|x| x.into_inner()).setting(&k).ok().flatten();
             if let Some((_, path)) = saved.as_deref().and_then(|s| s.split_once('|')) {
+                let video = PathBuf::from(path);
+                let _ = tokio::task::spawn_blocking(move || remove_sidecars(&video)).await;
                 let _ = tokio::fs::remove_file(path).await;
             }
             let _ = self.db.lock().unwrap_or_else(|x| x.into_inner()).set_setting(&k, "");
+            for dir in self.folders() {
+                remove_subtitle_index(&dir.join(format!("{}.subs.json", k.replace(':', "_"))));
+            }
         }
+    }
+
+    /// The subtitle tracks saved for a movie or show download, by its storage key.
+    pub(crate) fn saved_lookup_subtitles(&self, key: &str) -> Vec<hls::HlsSubtitle> {
+        self.folders().iter().map(|d| subtitles_in(&d.join(format!("{}.subs.json", key.replace(':', "_"))))).find(|s| !s.is_empty()).unwrap_or_default()
     }
 
     /// Bytes used by finished and running downloads.
@@ -323,7 +382,7 @@ impl Downloads {
             let Ok(read) = std::fs::read_dir(dir) else { return 0 };
             read.flatten().map(|e| match e.metadata() { Ok(m) if m.is_dir() => size(&e.path()), Ok(m) => m.len(), Err(_) => 0 }).sum()
         }
-        size(&self.folder)
+        self.folders().iter().map(|d| size(d)).sum()
     }
 }
 
@@ -406,21 +465,23 @@ async fn finish_file(part: &std::path::Path, folder: &std::path::Path, file_hash
     Ok(final_path)
 }
 
-async fn download_hls_to_disk(target: HlsDownloadTarget, folder: &std::path::Path, file_hash: &str, job: &HlsJob) -> Result<PathBuf> {
+async fn download_hls_to_disk(target: HlsDownloadTarget, folder: &std::path::Path, file_hash: &str, job: &HlsJob, want: Option<u32>) -> Result<PathBuf> {
     if let HlsDownloadTarget::File(url) = &target {
         return download_file_to_disk(url, folder, file_hash, job).await;
     }
+    let mut subtitles: Vec<hls::HlsSubtitle> = Vec::new();
     let (m3u8, referer, edges) = match target {
         HlsDownloadTarget::File(_) => unreachable!("handled above"),
         HlsDownloadTarget::Embed(embed_url) => {
             let resolved = hls::resolve_embed(&embed_url).await?;
+            subtitles = resolved.subtitles;
             (resolved.m3u8, resolved.referer, resolved.edges)
         }
         HlsDownloadTarget::Direct { url, referer } => (url, referer.unwrap_or_default(), Vec::new()),
     };
     let (res, master_url) = hls::fetch_with_edges(&m3u8, &referer, &edges).await?;
     let master_text = res.text().await.map_err(|e| CoreError::new(ErrorKind::Network, e.to_string()))?;
-    let (playlist_text, playlist_url) = match hls::pick_best_variant(&master_text, &master_url) {
+    let (playlist_text, playlist_url) = match hls::pick_variant(&master_text, &master_url, want) {
         Some(variant_url) => {
             let (r, final_url) = hls::fetch_with_edges(&variant_url, &referer, &edges).await?;
             let text = r.text().await.map_err(|e| CoreError::new(ErrorKind::Network, e.to_string()))?;
@@ -437,6 +498,8 @@ async fn download_hls_to_disk(target: HlsDownloadTarget, folder: &std::path::Pat
     let part = folder.join(format!("{file_hash}.ts.part"));
     let final_path = folder.join(format!("{file_hash}.ts"));
     let mut file = tokio::fs::File::create(&part).await.map_err(|e| CoreError::new(ErrorKind::Storage, e.to_string()))?;
+    let durations = hls::segment_durations(&playlist_text);
+    let mut lens: Vec<u64> = Vec::with_capacity(segs.len());
     for (i, seg_url) in segs.iter().enumerate() {
         if job.cancel.load(Ordering::Acquire) {
             drop(file);
@@ -446,13 +509,179 @@ async fn download_hls_to_disk(target: HlsDownloadTarget, folder: &std::path::Pat
         let (r, _) = hls::fetch_with_edges(seg_url, &referer, &edges).await?;
         let bytes = r.bytes().await.map_err(|e| CoreError::new(ErrorKind::Network, e.to_string()))?;
         file.write_all(&bytes).await.map_err(|e| CoreError::new(ErrorKind::Storage, e.to_string()))?;
+        lens.push(bytes.len() as u64);
         job.done_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         job.done_segs.store((i + 1) as u64, Ordering::Relaxed);
     }
     file.flush().await.map_err(|e| CoreError::new(ErrorKind::Storage, e.to_string()))?;
     drop(file);
     tokio::fs::rename(&part, &final_path).await.map_err(|e| CoreError::new(ErrorKind::Storage, e.to_string()))?;
+    // A playlist that points into the saved file by byte range. Players cannot open a bare .ts file, but they play this.
+    let _ = tokio::fs::write(final_path.with_extension("ts.m3u8"), vod_playlist(&lens, &durations)).await;
+    save_subtitles(&subtitles, folder, file_hash, &final_path).await;
     Ok(final_path)
+}
+
+/// Keeps the stream's subtitle tracks beside the saved video, so they show with no internet. A track that
+/// cannot be fetched is skipped, and never fails the download.
+async fn save_subtitles(subs: &[hls::HlsSubtitle], folder: &std::path::Path, file_hash: &str, video: &std::path::Path) {
+    let mut kept = Vec::new();
+    for (i, sub) in subs.iter().enumerate() {
+        let Ok(text) = hls::get_text(&sub.url, &sub.referer).await else { continue };
+        if hls::parse_vtt(&text).is_empty() {
+            continue;
+        }
+        let name = format!("{file_hash}.sub{i}.vtt");
+        if tokio::fs::write(folder.join(&name), text).await.is_ok() {
+            kept.push(serde_json::json!({ "label": sub.label, "language": sub.language, "file": name }));
+        }
+    }
+    if !kept.is_empty() {
+        let _ = tokio::fs::write(video.with_extension("ts.subs.json"), serde_json::Value::Array(kept).to_string()).await;
+    }
+}
+
+/// The subtitle tracks saved beside a downloaded video, as tracks that read from disk (`local:` addresses).
+pub(crate) fn saved_subtitles(video: &std::path::Path) -> Vec<hls::HlsSubtitle> {
+    subtitles_in(&video.with_extension("ts.subs.json"))
+}
+
+/// The tracks listed in one subtitle index file. Their files sit in the same folder.
+fn subtitles_in(index: &std::path::Path) -> Vec<hls::HlsSubtitle> {
+    let Ok(text) = std::fs::read_to_string(index) else { return Vec::new() };
+    let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else { return Vec::new() };
+    let folder = index.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    list.iter()
+        .filter_map(|v| {
+            let file = folder.join(v["file"].as_str()?);
+            file.exists().then(|| hls::HlsSubtitle {
+                label: v["label"].as_str().unwrap_or("Sub").to_string(),
+                language: v["language"].as_str().unwrap_or("en").to_string(),
+                url: format!("local:{}", file.to_string_lossy()),
+                referer: String::new(),
+            })
+        })
+        .collect()
+}
+
+/// Removes the playlist and subtitle files kept beside a saved video.
+fn remove_sidecars(video: &std::path::Path) {
+    remove_subtitle_index(&video.with_extension("ts.subs.json"));
+    let _ = std::fs::remove_file(video.with_extension("ts.m3u8"));
+}
+
+fn remove_subtitle_index(index: &std::path::Path) {
+    for sub in subtitles_in(index) {
+        if let Some(path) = sub.url.strip_prefix("local:") {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    let _ = std::fs::remove_file(index);
+}
+
+/// Movie and show subtitles come from a lookup online, so they are fetched when the download starts and kept
+/// beside it. The saved video then shows them with no internet.
+async fn save_cinema_subtitles(id: u32, episode: u32, magnet: String, folder: PathBuf) {
+    let Some(hash) = storage_key(&magnet).map(|k| k.replace(':', "_")) else { return };
+    let index = folder.join(format!("{hash}.subs.json"));
+    if !subtitles_in(&index).is_empty() {
+        return;
+    }
+    let _ = tokio::fs::create_dir_all(&folder).await;
+    let found = crate::play::lookup_outside(id, episode, crate::play::release_name(&magnet).as_deref()).await;
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut kept = Vec::new();
+    for (i, l) in found.iter().enumerate() {
+        let Ok(cues) = crate::opensubs::fetch(&l.url).await else { continue };
+        if cues.is_empty() {
+            continue;
+        }
+        let nth = seen.entry(l.language.clone()).or_insert(0);
+        *nth += 1;
+        let base = crate::subtitles::readable_name(None, &l.language);
+        let label = if *nth == 1 { base } else { format!("{base} {nth}") };
+        let name = format!("{hash}.cc{i}.json");
+        let Ok(body) = serde_json::to_string(&cues) else { continue };
+        if tokio::fs::write(folder.join(&name), body).await.is_ok() {
+            kept.push(json!({ "label": label, "language": l.language, "file": name }));
+        }
+    }
+    if !kept.is_empty() {
+        let _ = tokio::fs::write(&index, serde_json::Value::Array(kept).to_string()).await;
+    }
+}
+
+/// A VOD playlist over one saved file: every segment is a byte range of it. `{URL}` is filled in when it is served.
+pub(crate) fn vod_playlist(lens: &[u64], durations: &[f64]) -> String {
+    let target = durations.iter().cloned().fold(1.0_f64, f64::max).ceil() as u64;
+    let mut out = format!("#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n");
+    let mut offset = 0u64;
+    for (i, len) in lens.iter().enumerate() {
+        let d = durations.get(i).copied().unwrap_or(0.0);
+        out.push_str(&format!("#EXTINF:{d:.3},\n#EXT-X-BYTERANGE:{len}@{offset}\n{{URL}}\n"));
+        offset += len;
+    }
+    out.push_str("#EXT-X-ENDLIST\n");
+    out
+}
+
+/// Where each original segment starts inside a saved .ts file. Every segment of a stream begins with a PAT packet
+/// (PID 0, start of payload), so those packets mark the cuts. Always starts with 0.
+pub(crate) fn ts_cuts(path: &std::path::Path) -> Vec<u64> {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else { return vec![0] };
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+    let mut cuts = vec![0u64];
+    let mut packet = [0u8; 188];
+    let mut at = 0u64;
+    while reader.read_exact(&mut packet).is_ok() {
+        if packet[0] != 0x47 {
+            return vec![0]; // not a plain 188-byte transport stream: leave it in one piece
+        }
+        let pid = (u16::from(packet[1] & 0x1f) << 8) | u16::from(packet[2]);
+        if pid == 0 && packet[1] & 0x40 != 0 && at > 0 {
+            cuts.push(at);
+        }
+        at += 188;
+    }
+    cuts
+}
+
+#[cfg(test)]
+mod vod_tests {
+    #[test]
+    fn finds_segment_starts_by_their_pat_packets() {
+        let mut data = Vec::new();
+        for i in 0..6u8 {
+            let mut p = [0u8; 188];
+            p[0] = 0x47;
+            if i % 3 == 0 {
+                p[1] = 0x40; // PID 0, start of payload
+            } else {
+                p[1] = 0x01;
+                p[2] = 0x00 + i;
+            }
+            data.extend_from_slice(&p);
+        }
+        let path = std::env::temp_dir().join(format!("kitsu_ts_cuts_{}.ts", std::process::id()));
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(super::ts_cuts(&path), vec![0, 188 * 3]);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod vod_playlist_tests {
+    use super::*;
+
+    #[test]
+    fn playlist_points_into_the_file_by_byte_range() {
+        let text = vod_playlist(&[100, 50], &[6.0, 4.5]);
+        assert!(text.contains("#EXT-X-TARGETDURATION:6"));
+        assert!(text.contains("#EXTINF:6.000,\n#EXT-X-BYTERANGE:100@0\n{URL}"));
+        assert!(text.contains("#EXT-X-BYTERANGE:50@100\n{URL}"));
+        assert!(text.trim_end().ends_with("#EXT-X-ENDLIST"));
+    }
 }
 
 #[cfg(test)]

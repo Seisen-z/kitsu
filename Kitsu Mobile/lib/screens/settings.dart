@@ -37,6 +37,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final values = <String, String?>{};
   Map<String, dynamic> prefs = {};
   String version = '';
+  String downloadFolder = '';
   UpdateInfo? update;
   String updateNote = 'Not checked yet';
   bool checking = false;
@@ -50,11 +51,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<List<dynamic>> _load() async {
     final r = await Future.wait([
-      for (final k in ['subtitle_language', 'notify_episodes', 'player_prefs']) ask('get_setting', {'key': k}),
+      for (final k in ['subtitle_language', 'notify_episodes', 'player_prefs', 'auto_download']) ask('get_setting', {'key': k}),
     ]);
     values
       ..['subtitle_language'] = r[0] as String?
-      ..['notify_episodes'] = r[1] as String?;
+      ..['notify_episodes'] = r[1] as String?
+      ..['auto_download'] = r[3] as String?;
+    try {
+      final folder = await ask('download_folder');
+      if (folder is String) downloadFolder = folder;
+    } catch (_) {}
     try {
       prefs = r[2] == null ? {} : jsonDecode(r[2] as String) as Map<String, dynamic>;
     } catch (_) {
@@ -118,9 +124,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (!ok && mounted) _say('Could not open the download link');
   }
 
-  void _say(String text) => ScaffoldMessenger.of(context)
-    ..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(text)));
+  void _say(String text) => showToast(context, text, error: RegExp(r"could not|blocked|can't|went wrong|try again", caseSensitive: false).hasMatch(text));
 
   Future<void> _set(String key, String value) async {
     final before = values[key];
@@ -257,6 +261,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       }
                     },
                   ),
+                ),
+                SettingRow(
+                  title: 'Download new episodes',
+                  hint: 'When a new episode comes out for a show you already downloaded, it is saved to your phone right away. Needs episode alerts on.',
+                  trailing: KitsuSwitch(
+                    on: values['auto_download'] == 'on',
+                    onChanged: (v) async {
+                      setState(() => values['auto_download'] = v ? 'on' : 'off');
+                      await ask('set_setting', {'key': 'auto_download', 'value': v ? 'on' : 'off'}).catchError((_) => null);
+                    },
+                  ),
+                ),
+                SettingRow(
+                  title: 'Download location',
+                  hint: downloadFolder.isEmpty ? 'Saved inside the Kitsu app on your phone' : 'Saved to $downloadFolder. Phones keep downloads inside the app so they stay private.',
                 ),
                 SettingRow(
                   title: 'Try it',

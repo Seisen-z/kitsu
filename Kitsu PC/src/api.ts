@@ -2,15 +2,40 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AiringItem, AnimeDetails, AnimeSummary, Candidate, ContinueItem, CoreError, Filters,
-  CinemaKind, CinemaOrder, HomeFeed, ImportReport, Progress, SkipTimes, SubTrack, CuePage, StreamHandle, TitlePage, WatchEntry, WatchStatus,
+  CinemaKind, DownloadItem, CinemaOrder, HomeFeed, ImportReport, Progress, SkipTimes, SubTrack, CuePage, StreamHandle, TitlePage, WatchEntry, WatchStatus,
 } from "./types";
 
 const CATALOG_TTL_MS = 10 * 60 * 1000;
 const catalogCache = new Map<string, { at: number; rows: Promise<AnimeSummary[]> }>();
+const memoCache = new Map<string, { at: number; value: Promise<unknown> }>();
+
+/** Remembers a read for a few minutes, so going back to a screen shows it at once with no reload. Failures are not kept. */
+function memo<T>(key: string, load: () => Promise<T>, ttl = CATALOG_TTL_MS): Promise<T> {
+  const hit = memoCache.get(key);
+  if (hit && Date.now() - hit.at < ttl) return hit.value as Promise<T>;
+  const value = load();
+  memoCache.set(key, { at: Date.now(), value });
+  value.catch(() => memoCache.delete(key));
+  if (memoCache.size > 400) memoCache.delete(memoCache.keys().next().value!);
+  return value;
+}
+
+let imageBase: string | null = null;
+
+/** Asks the core where pictures are cached. Call once before the first screen draws. */
+export async function loadImageBase(): Promise<void> {
+  try { imageBase = await invoke<string>("image_base"); } catch { imageBase = null; }
+}
+
+/** A picture address that goes through the core's disk cache: fetched once, then instant and offline-safe. */
+export function cached(url: string | null | undefined): string | null | undefined {
+  if (!url || !imageBase || !/^https?:/i.test(url)) return url;
+  return `${imageBase}?u=${encodeURIComponent(url)}`;
+}
 
 export const api = {
   search: (f: Filters, page: number) =>
-    invoke<AnimeSummary[]>("search", { query: f.query, season: f.season, year: f.year, genre: f.genre, format: f.format, sort: f.sort, page }),
+    memo(`search:${JSON.stringify([f, page])}`, () => invoke<AnimeSummary[]>("search", { query: f.query, season: f.season, year: f.year, genre: f.genre, format: f.format, sort: f.sort, page })),
   cinemaCatalog: (kind: CinemaKind, order: CinemaOrder, genre: string | null, search: string | null, page: number) => {
     // Pages are remembered for a few minutes, so coming back to a screen is instant.
     const key = JSON.stringify([kind, order, genre, search, page]);
@@ -21,19 +46,26 @@ export const api = {
     rows.catch(() => catalogCache.delete(key));
     return rows;
   },
-  creditTitles: (id: number, name: string, page: number) => invoke<TitlePage>("credit_titles", { id, name, page }),
-  popular: (page: number) => invoke<AnimeSummary[]>("popular", { page }),
-  airingThisWeek: (page: number) => invoke<AiringItem[]>("airing_this_week", { page }),
-  homeFeed: () => invoke<HomeFeed>("home_feed"),
-  latestEpisodes: (page: number) => invoke<AiringItem[]>("latest_episodes", { page }),
+  creditTitles: (id: number, name: string, page: number) => memo(`credit:${id}:${name}:${page}`, () => invoke<TitlePage>("credit_titles", { id, name, page })),
+  popular: (page: number) => memo(`popular:${page}`, () => invoke<AnimeSummary[]>("popular", { page })),
+  airingThisWeek: (page: number) => memo(`airweek:${page}`, () => invoke<AiringItem[]>("airing_this_week", { page })),
+  homeFeed: () => memo("home", () => invoke<HomeFeed>("home_feed")),
+  latestEpisodes: (page: number) => memo(`latest:${page}`, () => invoke<AiringItem[]>("latest_episodes", { page })),
   randomAnime: () => invoke<AnimeSummary>("random_anime"),
-  airingSchedule: () => invoke<AiringItem[]>("airing_schedule"),
-  seasons: (id: number) => invoke<AnimeSummary[]>("anime_seasons", { id }),
-  details: (id: number) => invoke<AnimeDetails>("anime_details", { id }),
+  airingSchedule: () => memo("schedule", () => invoke<AiringItem[]>("airing_schedule")),
+  seasons: (id: number) => memo(`seasons:${id}`, () => invoke<AnimeSummary[]>("anime_seasons", { id })),
+  details: (id: number) => memo(`details:${id}`, () => invoke<AnimeDetails>("anime_details", { id })),
   fileSkipTimes: (streamId: string) => invoke<SkipTimes>("file_skip_times", { streamId }),
   skipTimes: (malId: number, episode: number, length = 0) => invoke<SkipTimes>("skip_times", { malId, episode, length }),
   subtitleFocus: (streamId: string, seconds: number) => invoke<void>("subtitle_focus", { streamId, seconds }),
   subtitleTracks: (streamId: string) => invoke<SubTrack[]>("subtitle_tracks", { streamId }),
+  downloadStart: (anime: AnimeSummary, episode: number, magnet: string) => invoke<void>("download_start", { anime, episode, magnet }),
+  downloadFolder: () => invoke<string>("download_folder"),
+  setDownloadFolder: (path: string) => invoke<string>("set_download_folder", { path }),
+  downloadQualities: (input: string) => invoke<number[]>("download_qualities", { input }),
+  downloadList: () => invoke<DownloadItem[]>("download_list"),
+  downloadRemove: (animeId: number, episode: number) => invoke<void>("download_remove", { animeId, episode }),
+  imageBase: () => invoke<string>("image_base"),
   audioFallback: (streamId: string) => invoke<{ url: string; duration: number; skew_ms: number }>("audio_fallback", { streamId }),
   streamReady: (streamId: string) => invoke<number | null>("stream_ready", { streamId }),
   storageBytes: () => invoke<number>("storage_bytes"),

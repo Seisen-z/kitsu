@@ -3,6 +3,7 @@ import { Sidebar } from "./components/Sidebar";
 import { GrainFilter } from "./components/ui";
 import { useEpisodeAlerts } from "./alerts";
 import { UpdateWatcher } from "./updates";
+import { AlertToasts } from "./components/AlertToasts";
 import { NavProvider, useNav } from "./nav";
 import { Discover } from "./screens/Discover";
 import { Cinema } from "./screens/Cinema";
@@ -18,6 +19,7 @@ import { Schedule } from "./screens/Schedule";
 import { Search } from "./screens/Search";
 import { Settings } from "./screens/Settings";
 import { Watchlist } from "./screens/Watchlist";
+import { Downloads } from "./screens/Downloads";
 
 function Screen() {
   const { route } = useNav();
@@ -32,6 +34,7 @@ function Screen() {
     case "info": return <Info key={route.page} page={route.page} />;
     case "schedule": return <Schedule />;
     case "watchlist": return <Watchlist />;
+    case "downloads": return <Downloads />;
     case "settings": return <Settings />;
     case "credit": return <Credit key={`${route.id}-${route.person}`} id={route.id} name={route.person} />;
     case "details": return <Details key={route.id} id={route.id} episode={route.episode} />;
@@ -63,6 +66,7 @@ export function App() {
       <GrainFilter />
       <Shell />
       <UpdateWatcher />
+      <AlertToasts />
     </NavProvider>
   );
 }

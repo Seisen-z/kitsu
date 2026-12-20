@@ -111,6 +111,43 @@ pub async fn subtitle_cues(state: State<'_, AppState>, stream_id: String, track:
 }
 
 #[tauri::command]
+pub async fn download_start(state: State<'_, AppState>, anime: serde_json::Value, episode: u32, magnet: String) -> Res<()> {
+    state.playback.download_start(anime, episode, &magnet).await
+}
+
+#[tauri::command]
+pub async fn download_list(state: State<'_, AppState>) -> Res<Vec<serde_json::Value>> {
+    Ok(state.playback.download_list().await)
+}
+
+#[tauri::command]
+pub async fn download_remove(state: State<'_, AppState>, anime_id: u64, episode: u32) -> Res<()> {
+    state.playback.download_remove(anime_id, episode).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn download_folder(state: State<'_, AppState>) -> String {
+    state.playback.download_folder()
+}
+
+#[tauri::command]
+pub fn set_download_folder(state: State<'_, AppState>, path: String) -> Res<String> {
+    Ok(state.playback.set_download_folder(&path)?)
+}
+
+#[tauri::command]
+pub async fn download_qualities(state: State<'_, AppState>, input: String) -> Res<Vec<u32>> {
+    Ok(state.playback.download_qualities(&input).await)
+}
+
+/// Where pictures are loaded from. They are fetched once and kept on disk.
+#[tauri::command]
+pub fn image_base(state: State<'_, AppState>) -> String {
+    state.playback.image_base()
+}
+
+#[tauri::command]
 pub async fn audio_fallback(state: State<'_, AppState>, stream_id: String) -> Res<kitsu_core::AudioFallback> {
     state.playback.audio_fallback(&stream_id).await
 }

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../core.dart';
 import '../downloads.dart';
 import '../playback.dart';
 import '../format.dart';
@@ -32,6 +33,8 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
               const Text('Downloads', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w700, letterSpacing: -0.4)),
               const SizedBox(height: 4),
               const Text('Watch these without internet.', style: TextStyle(color: muted)),
+              const SizedBox(height: 10),
+              const _FolderLine(),
             ];
             if (empty) {
               return Padding(
@@ -124,4 +127,23 @@ class _Row extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Where downloads are saved on the phone.
+class _FolderLine extends StatelessWidget {
+  const _FolderLine();
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<dynamic>(
+        future: ask('download_folder'),
+        builder: (context, snap) {
+          final path = snap.data is String ? snap.data as String : '';
+          if (path.isEmpty) return const SizedBox.shrink();
+          return Row(children: [
+            const Icon(Icons.folder_outlined, size: 16, color: muted),
+            const SizedBox(width: 6),
+            Expanded(child: Text(path, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: muted, fontSize: 12))),
+          ]);
+        },
+      );
 }

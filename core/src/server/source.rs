@@ -70,6 +70,7 @@ pub(crate) fn content_type_for(path: &Path) -> &'static str {
         "mkv" => "video/x-matroska",
         "webm" => "video/webm",
         "mov" => "video/quicktime",
+        "ts" => "video/mp2t",
         "avi" => "video/x-msvideo",
         _ => "application/octet-stream",
     }

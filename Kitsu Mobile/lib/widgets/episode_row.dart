@@ -37,8 +37,8 @@ class EpisodeRow extends StatelessWidget {
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    Art(episode['thumb_url'] as String?),
-                    if (episode['thumb_url'] == null)
+                    Art(episode['thumb_url'] as String?, fallback: (anime['banner_url'] ?? anime['cover_url']) as String?),
+                    if (episode['thumb_url'] == null && anime['banner_url'] == null && anime['cover_url'] == null)
                       Center(child: Text('$number', style: const TextStyle(color: muted, fontWeight: FontWeight.w600, fontSize: 18))),
                     if (aired) const Center(child: Icon(Icons.play_arrow_rounded, size: 28, color: Color(0xCCFFFFFF))),
                   ],

@@ -39,6 +39,10 @@ Future<void> main() async {
     ));
     return;
   }
+  await loadImageBase();
+  // Keep more pictures in memory, so scrolling back never reloads them.
+  PaintingBinding.instance.imageCache.maximumSize = 2000;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 400 << 20;
   // Picks up downloads that were running when the app closed.
   downloads.refresh();
   applyAlerts().catchError((_) {});

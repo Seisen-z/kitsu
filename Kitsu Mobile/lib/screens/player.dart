@@ -98,6 +98,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   // Subtitles and sound.
   List<_Sub> outside = [];
   bool outsideDone = false;
+  bool _audioChose = false;
   bool chose = false;
   String subKey = 'off';
   final loadedCues = <int, SubtitleTrack>{};
@@ -142,7 +143,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     subs.addAll([
       player.stream.playing.listen((v) {
         if (!mounted) return;
-        setState(() => playing = v);
+        setState(() { playing = v; if (v && error != null && opened) error = null; });
         v ? _armHide() : hideTimer?.cancel();
       }),
       player.stream.buffering.listen((v) => mounted ? setState(() => buffering = v) : null),
@@ -174,6 +175,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         if (!mounted) return;
         setState(() {});
         _autoPick();
+        _autoAudio();
       }),
       player.stream.completed.listen((done) {
         if (!done || leaving) return;
@@ -186,7 +188,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       }),
       player.stream.error.listen((e) {
         debugPrint('KITSU player error: $e');
-        if (mounted && e.isNotEmpty && !leaving) setState(() => error = "This video isn't available right now. Try again.");
+        if (!mounted || e.isEmpty || leaving) return;
+        // The player also reports small problems while the video plays fine (a stray track, a subtitle it cannot read).
+        // Only a video that never started is a failure, so wait a moment and check that it really is not playing.
+        Future.delayed(const Duration(seconds: 4), () {
+          if (!mounted || leaving || playing || picture || position.value > const Duration(seconds: 1)) return;
+          setState(() => error = "This video isn't available right now. Try again.");
+        });
       }),
     ]);
   }
@@ -196,7 +204,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   Future<void> _start() async {
     final id = attempt;
     try {
-      setState(() { status = 'Finding the video'; error = null; opened = false; picture = false; });
+      setState(() { status = 'Finding the video'; error = null; opened = false; picture = false; _audioChose = false; });
       // Details give the episode names, the next episode and the MyAnimeList id for skip times.
       unawaited(ask('anime_details', {'id': animeId}).then((d) {
         if (!mounted) return;
@@ -455,6 +463,26 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   String _title(String s) => s[0].toUpperCase() + s.substring(1);
+
+  bool _isEnglishAudio(AudioTrack t) {
+    final l = (t.language ?? '').toLowerCase();
+    final n = (t.title ?? '').toLowerCase();
+    return l.startsWith('en') || n.contains('english');
+  }
+
+  /// English plays by default. When the file's first sound is another language, the English one is chosen at once.
+  void _autoAudio() {
+    if (_audioChose) return;
+    final tracks = player.state.tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList();
+    if (tracks.isEmpty) return;
+    _audioChose = true;
+    if (tracks.length < 2) return;
+    final english = tracks.where(_isEnglishAudio).firstOrNull;
+    if (english != null && english.id != player.state.track.audio.id) {
+      player.setAudioTrack(english);
+      if (mounted) setState(() {});
+    }
+  }
 
   Future<void> _loadOutside() async {
     // Movies and TV list their subtitles from the streaming addon, so the file is never scanned.
@@ -727,7 +755,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       });
 
   void _audioSheet() => _sheet('Sound', (context, set) {
-        final tracks = player.state.tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList();
+        final tracks = player.state.tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList()
+          ..sort((a, b) => (_isEnglishAudio(b) ? 1 : 0).compareTo(_isEnglishAudio(a) ? 1 : 0));
         final current = player.state.track.audio.id;
         final subRel = !cinema ? mirrors?.where((r) => ((r['subtitles'] as List<dynamic>?) ?? const []).contains('Sub')).firstOrNull : null;
         final dubRel = !cinema ? mirrors?.where((r) => ((r['subtitles'] as List<dynamic>?) ?? const []).contains('Dub')).firstOrNull : null;
@@ -876,7 +905,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   @override
   Widget build(BuildContext context) {
     // Like PC: the loader stays until the video is open and its length is known.
-    final loading = (!opened || duration == Duration.zero || !picture) && error == null;
+    final loading = (!opened || duration == Duration.zero || !picture) && (error == null || playing);
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
@@ -898,7 +927,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           if (hud != null && level != null) _hud(),
           if (toast != null) Positioned(left: 0, right: 0, bottom: 96, child: Center(child: _toast(toast!))),
           if (loading) _loading(),
-          if (error != null) _errorView(),
+          if (error != null && !playing) _errorView(),
         ],
       ),
     );
@@ -930,8 +959,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   Widget _toast(String text) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-        decoration: BoxDecoration(color: const Color(0xCC000000), borderRadius: BorderRadius.circular(8)),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        decoration: BoxDecoration(color: const Color(0xE6171717), borderRadius: BorderRadius.circular(14), border: Border.all(color: divider)),
         child: Text(text, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500)),
       );
 

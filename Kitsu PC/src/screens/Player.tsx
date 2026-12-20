@@ -1,13 +1,13 @@
 import { listen } from "@tauri-apps/api/event";
 import Hls from "hls.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, toCoreError } from "../api";
+import { api, cached, toCoreError } from "../api";
 import { Icon } from "../components/Icon";
 import { ControlButton, Popover, PopoverTitle, Row, Slider, Switch, Choice } from "../components/player/parts";
 import { savedMirror, saveMirror } from "../mirror";
 import { byCodec, getCodec } from "../codec";
 import { LogoLoader } from "../components/LogoLoader";
-import { Button, ErrorLine } from "../components/ui";
+import { Button } from "../components/ui";
 import { useAsync } from "../hooks";
 import { autoOrder, autoState, isAuto, clock, episodeName, episodeShort, isCinema, posterGradient } from "../lib";
 import { useNav } from "../nav";
@@ -67,11 +67,9 @@ function SubLines({ lines, size, look }: { lines: { text: string }[]; size: SubS
 
 const isEnglishTrack = (t: { language?: string; label?: string }) =>
   (t.language ?? "").toLowerCase().startsWith("en") || (t.label ?? "").toLowerCase().includes("english");
-/** Only the English tracks when the file has any, so a Hindi + English release shows just English. */
-const englishOnly = <T extends { language?: string; label?: string }>(list: T[]): T[] => {
-  const eng = list.filter(isEnglishTrack);
-  return eng.length > 0 ? eng : list;
-};
+/** Every track, with English first, so English is the one to reach for. */
+const englishFirst = <T extends { language?: string; label?: string }>(list: T[]): T[] =>
+  [...list].sort((a, b) => Number(isEnglishTrack(b)) - Number(isEnglishTrack(a)));
 
 interface AudioTrackLike { label: string; language: string; enabled: boolean }
 
@@ -129,6 +127,8 @@ export function Player({ anime, episode, input: given }: Props) {
   const [fileAudioTracks, setFileAudioTracks] = useState<{ index: number; language: string; label: string }[]>([]);
   const [audioIdx, setAudioIdx] = useState(0);
   const audioIdxRef = useRef(0);
+  const [hlsAudio, setHlsAudio] = useState<{ index: number; label: string; language: string }[]>([]);
+  const [hlsAudioIdx, setHlsAudioIdx] = useState(0);
 
   const details = useAsync(() => api.details(anime.id), [anime.id]);
   // The name of this episode, when the details know it.
@@ -269,13 +269,17 @@ export function Player({ anime, episode, input: given }: Props) {
     audioIdxRef.current = 0;
     setAudioIdx(0);
     setFileAudioTracks([]);
-    if (!stream || stream.url.includes(".m3u8") || isCinema(anime)) return;
+    if (!stream || stream.url.includes(".m3u8")) return;
     let live = true;
     api.audioTracks(stream.stream_id).then((list) => {
       if (!live || list.length === 0) return;
       setFileAudioTracks(list);
+      // English plays by default. A file whose first sound is another language is switched to its English one.
+      const eng = list.find(isEnglishTrack);
+      if (eng && eng.index !== 0 && list.length > 1) void pickAudioTrack(eng.index);
     }, () => {});
     return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stream]);
 
   // Once something plays, the title joins the Watching list so it shows under "Last watched".
@@ -329,8 +333,13 @@ export function Player({ anime, episode, input: given }: Props) {
         lowLatencyMode: false,
         capLevelToPlayerSize: false,
         abrEwmaDefaultEstimate: 10_000_000,
-        maxBufferLength: 30,
-        maxMaxBufferLength: 60,
+        // Load far ahead of the playhead (the white strip on the seek bar), and start fetching before play is pressed.
+        maxBufferLength: 120,
+        maxMaxBufferLength: 600,
+        maxBufferSize: 400 * 1000 * 1000,
+        startFragPrefetch: true,
+        backBufferLength: 30,
+        startLevel: -1,
         playlistLoadPolicy: {
           default: {
             maxTimeToFirstByteMs: 60_000,
@@ -371,6 +380,15 @@ export function Player({ anime, episode, input: given }: Props) {
         setHlsLevels(levels);
         setHlsLevel(-1);
       });
+      hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
+        const list = hls.audioTracks.map((t, index) => ({ index, label: t.name || t.lang || `Track ${index + 1}`, language: t.lang ?? "" }));
+        setHlsAudio(list);
+        // English by default, with no trip through the menu.
+        const eng = list.find(isEnglishTrack);
+        const want = eng ? eng.index : hls.audioTrack;
+        if (want >= 0 && want !== hls.audioTrack) hls.audioTrack = want;
+        setHlsAudioIdx(want >= 0 ? want : 0);
+      });
       hls.on(Hls.Events.LEVEL_SWITCHED, (_ev, data) => {
         setActiveHlsLevel(data.level);
       });
@@ -396,6 +414,7 @@ export function Player({ anime, episode, input: given }: Props) {
         hlsRef.current = null;
         hlsLevelRef.current = -1;
         hls.destroy();
+        setHlsAudio([]);
         setHlsLevels([]);
         setHlsLevel(-1);
         setActiveHlsLevel(-1);
@@ -516,6 +535,13 @@ export function Player({ anime, episode, input: given }: Props) {
       handle.current = null;
     };
   }, [anime, episode, input, attempt]);
+
+  // While an episode plays, the next one's sources are looked up in the background, so it starts without the wait.
+  useEffect(() => {
+    if (!playing || nextEp === null || isCinema(anime)) return;
+    const t = window.setTimeout(() => void api.releases(anime, nextEp).catch(() => {}), 15_000);
+    return () => clearTimeout(t);
+  }, [playing, nextEp, anime]);
 
   // Subtitles inside the mkv are read by the core. They are added to the video as the scan finds them.
   useEffect(() => {
@@ -975,13 +1001,22 @@ export function Player({ anime, episode, input: given }: Props) {
   }, [stream, duration, dataReady, convert]);
 
   if (error) {
+    const offline = error.kind === "Network" && /internet|connect/i.test(error.message);
     return (
-      <div className="flex h-full flex-col items-start gap-5 p-8">
-        <button onClick={nav.back} aria-label="Back" className="flex h-11 w-11 items-center"><Icon name="back" size={26} /></button>
-        <ErrorLine error={error} />
-        <div className="flex gap-2.5">
+      <div className="relative flex h-full flex-col items-center justify-center bg-black px-8 text-center">
+        <button onClick={nav.back} aria-label="Back" className="absolute left-8 top-6 flex h-11 w-11 items-center justify-center transition duration-fast ease-snap hover:opacity-85 active:scale-[0.97]"><Icon name="back" size={26} /></button>
+        <div className="flex h-20 w-20 items-center justify-center rounded-full bg-field text-text-muted">
+          <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            {offline
+              ? <><path d="M2 8.8a15 15 0 0120 0M5 12.5a10 10 0 0114 0M8.5 16a5 5 0 017 0" /><path d="M12 20h.01" /><path d="M3 3l18 18" /></>
+              : <><circle cx="12" cy="12" r="9" /><path d="M12 7.5v5.5M12 16.5h.01" /></>}
+          </svg>
+        </div>
+        <h2 className="mt-6 font-display text-section font-semibold">{offline ? "You're offline" : "Can't play this right now"}</h2>
+        <p role="alert" className="mt-2 max-w-md text-body-l text-text-muted">{error.message}</p>
+        <div className="mt-7 flex gap-2.5">
           <Button onClick={() => setAttempt((n) => n + 1)}>Try again</Button>
-          <Button variant="secondary" onClick={nav.back}>Back</Button>
+          <Button variant="secondary" onClick={nav.back}>Go back</Button>
         </div>
       </div>
     );
@@ -1062,6 +1097,7 @@ export function Player({ anime, episode, input: given }: Props) {
           ref={video}
           src={stream.url.includes(".m3u8") ? undefined : stream.url}
           crossOrigin="anonymous"
+          preload="auto"
           className="absolute inset-0 h-full w-full bg-black"
           style={{ objectFit: prefs.fit === "fill" ? "fill" : prefs.fit }}
           onClick={(e) => { e.stopPropagation(); if (menu) setMenu(null); else toggle(); }}
@@ -1203,7 +1239,7 @@ export function Player({ anime, episode, input: given }: Props) {
                   {(details.data?.episode_list ?? []).filter((e) => e.aired).map((e) => (
                     <button key={e.number} onClick={() => void playEpisode(e.number)} className="flex w-full items-center gap-3.5 px-4 py-2 text-left hover:bg-selected">
                       <div className="relative aspect-video w-28 flex-none overflow-hidden rounded-s" style={{ background: posterGradient(anime) }}>
-                        {(e.thumb_url ?? anime.banner_url ?? anime.cover_url) && <img src={(e.thumb_url ?? anime.banner_url ?? anime.cover_url)!} alt="" loading="lazy" className="h-full w-full object-cover" />}
+                        {(e.thumb_url ?? anime.banner_url ?? anime.cover_url) && <img src={cached(e.thumb_url ?? anime.banner_url ?? anime.cover_url)!} alt="" loading="lazy" className="h-full w-full object-cover" />}
                         <span className="absolute bottom-1 left-1 rounded-bar bg-scrim/75 px-1.5 text-caption font-semibold">{episodeShort(anime, e.number)}</span>
                         {e.duration_min && <span className="absolute bottom-1 right-1 rounded-bar bg-scrim/75 px-1.5 text-caption">{e.duration_min}:00</span>}
                       </div>
@@ -1222,8 +1258,17 @@ export function Player({ anime, episode, input: given }: Props) {
               {menu === "audio" && (
                 <Popover width={300}>
                   <PopoverTitle>Audio Track</PopoverTitle>
-                  {fileAudioTracks.length > 0 ? (
-                    englishOnly(fileAudioTracks).map((t) => (
+                  {hlsAudio.length > 1 ? (
+                    englishFirst(hlsAudio).map((t) => (
+                      <Row
+                        key={t.index}
+                        label={t.label}
+                        checked={t.index === hlsAudioIdx}
+                        onClick={() => { if (hlsRef.current) hlsRef.current.audioTrack = t.index; setHlsAudioIdx(t.index); say(`Audio: ${t.label}`); }}
+                      />
+                    ))
+                  ) : fileAudioTracks.length > 0 ? (
+                    englishFirst(fileAudioTracks).map((t) => (
                       <Row
                         key={t.index}
                         label={t.label}
@@ -1234,7 +1279,7 @@ export function Player({ anime, episode, input: given }: Props) {
                   ) : audio.length === 0 ? (
                     <Row label="Original audio" checked />
                   ) : (
-                    audio.map((t, i) => ({ t, i })).filter(({ t }) => englishOnly(audio).includes(t)).map(({ t, i }) => (
+                    audio.map((t, i) => ({ t, i })).sort((a, b) => Number(isEnglishTrack(b.t)) - Number(isEnglishTrack(a.t))).map(({ t, i }) => (
                       <Row
                         key={i}
                         label={t.label || t.language || `Track ${i + 1}`}

@@ -466,7 +466,17 @@ pub(crate) fn deobfuscate_payload(blob: &str) -> Result<Value> {
 
 /// Fetches a WebVTT or SRT subtitle file with the required referer and parses its cues.
 pub async fn fetch_vtt(url: &str, referer: &str) -> Result<Vec<Cue>> {
-    let text = get_text(url, referer).await?;
+    // A `local:` address is a subtitle file saved with a download: WebVTT, or the lines as JSON for movies and shows.
+    let text = match url.strip_prefix("local:") {
+        Some(path) => {
+            let text = tokio::fs::read_to_string(path).await.map_err(|e| CoreError::new(ErrorKind::Storage, e.to_string()))?;
+            if path.ends_with(".json") {
+                return serde_json::from_str(&text).map_err(|e| net(format!("Saved subtitles were unreadable: {e}")));
+            }
+            text
+        }
+        None => get_text(url, referer).await?,
+    };
     Ok(parse_vtt(&text))
 }
 
@@ -540,6 +550,42 @@ pub(crate) fn resolve_url(base_url: &str, rel: &str) -> String {
     format!("{dir}/{}", rel.trim_start_matches('/'))
 }
 
+/// The picture heights a master playlist offers, tallest first, with no repeats. Empty for a plain media playlist.
+pub(crate) fn variant_heights(master_text: &str) -> Vec<u32> {
+    let mut heights: Vec<u32> = master_text
+        .lines()
+        .filter(|l| l.trim().starts_with("#EXT-X-STREAM-INF"))
+        .filter_map(|l| {
+            let res = l.split(',').find_map(|p| p.trim().strip_prefix("RESOLUTION="))?;
+            res.split('x').nth(1)?.trim().parse::<u32>().ok()
+        })
+        .collect();
+    heights.sort_unstable_by(|a, b| b.cmp(a));
+    heights.dedup();
+    heights
+}
+
+/// Like `pick_best_variant`, but when `want` is a picture height it takes that one, or the tallest one below it.
+pub(crate) fn pick_variant(master_text: &str, base_url: &str, want: Option<u32>) -> Option<String> {
+    let Some(want) = want else { return pick_best_variant(master_text, base_url) };
+    let mut best: Option<(u32, u64, String)> = None; // (height, bandwidth, url)
+    let mut pending: Option<(u32, u64)> = None;
+    for line in master_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line.starts_with("#EXT-X-STREAM-INF") {
+            let bw = line.split(',').find_map(|p| p.trim().strip_prefix("BANDWIDTH=")).and_then(|v| v.parse::<u64>().ok()).unwrap_or(1);
+            let h = line.split(',').find_map(|p| p.trim().strip_prefix("RESOLUTION=")).and_then(|r| r.split('x').nth(1)).and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+            pending = Some((h, bw));
+        } else if !line.starts_with('#') {
+            if let Some((h, bw)) = pending.take() {
+                if h <= want && best.as_ref().is_none_or(|(bh, bb, _)| (h, bw) > (*bh, *bb)) {
+                    best = Some((h, bw, resolve_url(base_url, line)));
+                }
+            }
+        }
+    }
+    best.map(|(_, _, u)| u).or_else(|| pick_best_variant(master_text, base_url))
+}
+
 /// Picks the highest-resolution / highest-bandwidth variant playlist URL from a master `.m3u8`.
 /// Returns `None` if `text` is already a media playlist (no `#EXT-X-STREAM-INF`).
 pub(crate) fn pick_best_variant(master_text: &str, base_url: &str) -> Option<String> {
@@ -579,6 +625,20 @@ pub(crate) fn segment_urls(playlist_text: &str, base_url: &str) -> Vec<String> {
         .collect()
 }
 
+/// The length of each segment in seconds, in playlist order (the `#EXTINF` values).
+pub(crate) fn segment_durations(playlist_text: &str) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut pending = 0.0;
+    for line in playlist_text.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            pending = rest.split(',').next().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        } else if !line.is_empty() && !line.starts_with('#') {
+            out.push(pending);
+        }
+    }
+    out
+}
+
 /// Fetches a URL using `edges` fallback when `url` is relative or primary host fails.
 pub(crate) async fn fetch_with_edges(url: &str, referer: &str, edges: &[String]) -> Result<(reqwest::Response, String)> {
     let mut candidates = Vec::new();
@@ -605,7 +665,8 @@ pub(crate) async fn fetch_with_edges(url: &str, referer: &str, edges: &[String])
         .filter(|o| o.starts_with("http://") || o.starts_with("https://"));
 
     let mut last_err = String::from("no candidate hosts");
-    for cand in candidates {
+    let total = candidates.len();
+    for (n, cand) in candidates.into_iter().enumerate() {
         let mut req = http_client().get(&cand);
         if !referer.is_empty() {
             req = req.header(REFERER, referer);
@@ -613,10 +674,13 @@ pub(crate) async fn fetch_with_edges(url: &str, referer: &str, edges: &[String])
         if let Some(ref o) = origin {
             req = req.header(ORIGIN, o);
         }
-        match req.send().await {
-            Ok(r) if r.status().is_success() => return Ok((r, cand)),
-            Ok(r) => last_err = format!("status {}", r.status().as_u16()),
-            Err(e) => last_err = e.to_string(),
+        // A host that does not answer is given up on quickly, so the next edge is tried at once instead of after a minute.
+        let patience = if n + 1 < total { Duration::from_secs(8) } else { Duration::from_secs(40) };
+        match tokio::time::timeout(patience, req.send()).await {
+            Ok(Ok(r)) if r.status().is_success() => return Ok((r, cand)),
+            Ok(Ok(r)) => last_err = format!("status {}", r.status().as_u16()),
+            Ok(Err(e)) => last_err = e.to_string(),
+            Err(_) => last_err = "timed out".to_string(),
         }
     }
     Err(net(format!("Stream fetch failed: {last_err}")))
