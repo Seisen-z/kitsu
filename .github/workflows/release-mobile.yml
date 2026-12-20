@@ -92,7 +92,11 @@ jobs:
       - run: flutter pub get
       # No Apple developer account is needed to build. The app is left unsigned, so it is installed with a
       # sideloading tool (AltStore, Sideloadly) that signs it with the person's own Apple ID.
-      - run: flutter build ios --release --no-codesign
+      - name: Build without signing
+        run: |
+          printf '\nCODE_SIGNING_ALLOWED=NO\nCODE_SIGNING_REQUIRED=NO\nCODE_SIGN_IDENTITY=\nDEVELOPMENT_TEAM=\n' | tee -a ios/Flutter/Release.xcconfig ios/Flutter/Debug.xcconfig
+          flutter build ios --release --no-codesign -v 2>&1 | tee ios-build.log | tail -60 || true
+          test -d build/ios/iphoneos/Runner.app || { grep -nE "error:|\*\* BUILD FAILED" ios-build.log | head -20; exit 1; }
       - name: Pack the .ipa
         run: |
           mkdir -p Payload
