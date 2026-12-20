@@ -13,6 +13,8 @@ import 'screens/search.dart';
 import 'screens/settings.dart';
 import 'src/rust/frb_generated.dart';
 import 'theme.dart';
+import 'updates.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'widgets/nav_bar.dart';
 import 'widgets/ui.dart';
 
@@ -70,7 +72,7 @@ class Shell extends StatefulWidget {
   State<Shell> createState() => _ShellState();
 }
 
-class _ShellState extends State<Shell> {
+class _ShellState extends State<Shell> with WidgetsBindingObserver {
   /// The page shown, and the tab the highlight is on. The highlight moves first, so its glide is not
   /// interrupted by the page being built in the same frame.
   int tab = 0;
@@ -83,6 +85,54 @@ class _ShellState extends State<Shell> {
     NavItem('Downloads', Icons.download_outlined, Icons.download_rounded),
     NavItem('Settings', Icons.tune_rounded, Icons.tune_rounded),
   ];
+
+  String? _offered;
+  DateTime? _lastCheck;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _lookForUpdate();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _lookForUpdate();
+  }
+
+  /// Checks GitHub for a newer phone release at launch and whenever the app comes back, at most every 30 minutes.
+  Future<void> _lookForUpdate() async {
+    final last = _lastCheck;
+    if (last != null && DateTime.now().difference(last) < const Duration(minutes: 30)) return;
+    _lastCheck = DateTime.now();
+    try {
+      final found = await checkForUpdate();
+      if (!mounted || found == null || _offered == found.version) return;
+      _offered = found.version;
+      final go = await showDialog<bool>(
+        context: context,
+        builder: (c) => AlertDialog(
+          backgroundColor: surface,
+          title: const Text('Update available'),
+          content: Text('Kitsu ${found.version} is ready. Installing it over this version keeps your list and downloads.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Later')),
+            TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('Download')),
+          ],
+        ),
+      );
+      if (go == true) await launchUrl(Uri.parse(found.url), mode: LaunchMode.externalApplication);
+    } catch (_) {
+      _lastCheck = null; // offline: try again next time
+    }
+  }
 
   void _select(int i) {
     if (i == navTab) return;

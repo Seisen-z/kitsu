@@ -10,6 +10,7 @@ import '../updates.dart';
 import 'info.dart';
 import '../widgets/settings_parts.dart';
 import '../widgets/state.dart';
+import '../widgets/ui.dart';
 
 const _languages = {
   'en': 'English',
