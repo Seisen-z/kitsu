@@ -13,6 +13,7 @@ import 'screens/search.dart';
 import 'screens/settings.dart';
 import 'src/rust/frb_generated.dart';
 import 'theme.dart';
+import 'update_dialog.dart';
 import 'updates.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'widgets/nav_bar.dart';
@@ -88,12 +89,14 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
 
   String? _offered;
   DateTime? _lastCheck;
+  int _unreadNotifications = 0;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _lookForUpdate();
+    _checkNotifications();
   }
 
   @override
@@ -104,7 +107,30 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _lookForUpdate();
+    if (state == AppLifecycleState.resumed) {
+      _lookForUpdate();
+      _checkNotifications();
+    }
+  }
+
+  Future<void> _checkNotifications() async {
+    try {
+      final seenRaw = await ask('get_setting', {'key': 'notifications_seen_at'});
+      final seenAt = int.tryParse((seenRaw as String?) ?? '') ?? 0;
+      final list = ((await ask('latest_episodes', {'page': 1})) as List<dynamic>).cast<Map<String, dynamic>>();
+      final count = list.where((it) {
+        final airsAt = (it['airing'] as Map<String, dynamic>?)?['airs_at'] as int? ?? 0;
+        return airsAt > seenAt;
+      }).length;
+      if (mounted) setState(() => _unreadNotifications = count);
+    } catch (_) {}
+  }
+
+  void _openNotifications() {
+    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    setState(() => _unreadNotifications = 0);
+    ask('set_setting', {'key': 'notifications_seen_at', 'value': '$now'}).catchError((_) {});
+    _open(const NotificationsScreen());
   }
 
   /// Checks GitHub for a newer phone release at launch and whenever the app comes back, at most every 30 minutes.
@@ -116,19 +142,30 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
       final found = await checkForUpdate();
       if (!mounted || found == null || _offered == found.version) return;
       _offered = found.version;
+      final notified = await ask('get_setting', {'key': 'notified_update_version'}).catchError((_) => null);
+      if (notified != found.version) {
+        await showUpdateAvailable(found.version);
+        ask('set_setting', {'key': 'notified_update_version', 'value': found.version}).catchError((_) {});
+      }
+      if (!mounted) return;
       final go = await showDialog<bool>(
         context: context,
         builder: (c) => AlertDialog(
           backgroundColor: surface,
           title: const Text('Update available'),
-          content: Text('Kitsu ${found.version} is ready. Installing it over this version keeps your list and downloads.'),
+          content: Text('Kitsu ${found.version} is ready. Updating keeps your list and downloads.'),
           actions: [
             TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Later')),
-            TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('Download')),
+            TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('Update')),
           ],
         ),
       );
-      if (go == true) await launchUrl(Uri.parse(found.url), mode: LaunchMode.externalApplication);
+      if (go != true || !mounted) return;
+      if (!found.isApk) {
+        await launchUrl(Uri.parse(found.url), mode: LaunchMode.externalApplication);
+        return;
+      }
+      await runInAppUpdate(context, found);
     } catch (_) {
       _lastCheck = null; // offline: try again next time
     }
@@ -145,47 +182,61 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   void _open(Widget screen) => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => screen));
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-        body: Stack(
-          children: [
-            IndexedStack(
-              index: tab,
-              children: const [
-                AnimeScreen(),
-                CinemaScreen(kind: 'Movie', title: 'Movies'),
-                CinemaScreen(kind: 'Series', title: 'TV Shows'),
-                DownloadsScreen(),
-                SettingsScreen(),
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: downloads,
+        builder: (context, _) {
+          final ongoing = downloads.items.where((d) => d['state'] != 'done' && d['state'] != 'failed').length;
+          return Scaffold(
+            body: Stack(
+              children: [
+                IndexedStack(
+                  index: tab,
+                  children: const [
+                    AnimeScreen(),
+                    CinemaScreen(kind: 'Movie', title: 'Movies'),
+                    CinemaScreen(kind: 'Series', title: 'TV Shows'),
+                    DownloadsScreen(),
+                    SettingsScreen(),
+                  ],
+                ),
+                if (tab < 3)
+                  Positioned(
+                    top: MediaQuery.paddingOf(context).top + 8,
+                    right: 8,
+                    child: Row(children: [
+                      _TopButton(Icons.notifications_none_rounded, 'Notifications', _openNotifications, badge: _unreadNotifications),
+                      _TopButton(Icons.download_rounded, 'Downloads', () => _select(3), badge: ongoing),
+                      _TopButton(Icons.search_rounded, 'Search', () => _open(SearchScreen(scope: tab))),
+                    ]),
+                  ),
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: RepaintBoundary(
+                    child: FloatingNav(
+                      items: items,
+                      index: navTab,
+                      onSelect: _select,
+                      badges: {if (ongoing > 0) 3: ongoing},
+                    ),
+                  ),
+                ),
               ],
             ),
-            if (tab < 3)
-              Positioned(
-                top: MediaQuery.paddingOf(context).top + 8,
-                right: 8,
-                child: Row(children: [
-                  _TopButton(Icons.notifications_none_rounded, 'Notifications', () => _open(const NotificationsScreen())),
-                  _TopButton(Icons.download_rounded, 'Downloads', () => _select(3)),
-                  _TopButton(Icons.search_rounded, 'Search', () => _open(SearchScreen(scope: tab))),
-                ]),
-              ),
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 0,
-              child: RepaintBoundary(child: FloatingNav(items: items, index: navTab, onSelect: _select)),
-            ),
-          ],
-        ),
+          );
+        },
       );
 }
 
 /// A round-cornered icon over the page art, top right.
 class _TopButton extends StatelessWidget {
-  const _TopButton(this.icon, this.label, this.onTap);
+  const _TopButton(this.icon, this.label, this.onTap, {this.badge = 0});
 
   final IconData icon;
   final String label;
   final VoidCallback onTap;
+  final int badge;
 
   @override
   Widget build(BuildContext context) => Tappable(
@@ -193,12 +244,32 @@ class _TopButton extends StatelessWidget {
         child: Semantics(
           button: true,
           label: label,
-          child: Container(
-            width: 44,
-            height: 44,
-            margin: const EdgeInsets.only(left: 4),
-            decoration: BoxDecoration(color: const Color(0x660E0E0E), borderRadius: BorderRadius.circular(12)),
-            child: Icon(icon, size: 24),
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                margin: const EdgeInsets.only(left: 4),
+                decoration: BoxDecoration(color: const Color(0x660E0E0E), borderRadius: BorderRadius.circular(12)),
+                child: Icon(icon, size: 24),
+              ),
+              if (badge > 0)
+                Positioned(
+                  right: 2,
+                  top: 2,
+                  child: Container(
+                    constraints: const BoxConstraints(minWidth: 18, minHeight: 18),
+                    padding: const EdgeInsets.symmetric(horizontal: 5),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(color: accent, borderRadius: BorderRadius.circular(999)),
+                    child: Text(
+                      badge > 99 ? '99+' : '$badge',
+                      style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.w700, height: 1),
+                    ),
+                  ),
+                ),
+            ],
           ),
         ),
       );

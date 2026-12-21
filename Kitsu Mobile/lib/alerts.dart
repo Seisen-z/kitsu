@@ -29,6 +29,70 @@ const _details = NotificationDetails(
   android: AndroidNotificationDetails('episodes', 'New episodes', channelDescription: 'Tells you when an episode on your Watching list is out', importance: Importance.high, priority: Priority.high),
 );
 
+const _updateAvailableId = 900001;
+const _updateProgressId = 900002;
+const _updateAvailableDetails = NotificationDetails(
+  android: AndroidNotificationDetails('updates', 'App updates', channelDescription: 'Tells you when a new version of Kitsu is ready', importance: Importance.high, priority: Priority.high),
+);
+
+/// Notifies the phone when a newer version of Kitsu is available.
+Future<void> showUpdateAvailable(String version) async {
+  try {
+    await _initNotifications();
+    await _plugin.show(
+      id: _updateAvailableId,
+      title: 'Kitsu update available',
+      body: 'Version $version is ready to download inside the app.',
+      notificationDetails: _updateAvailableDetails,
+    );
+  } catch (_) {}
+}
+
+/// Shows or updates an ongoing progress bar in the notification shade while downloading an update APK.
+Future<void> showUpdateProgress(String version, int received, int total) async {
+  try {
+    await _initNotifications();
+    final hasTotal = total > 0;
+    final percent = hasTotal ? ((received * 100) ~/ total).clamp(0, 100) : 0;
+    final gotMb = (received / (1024 * 1024)).toStringAsFixed(1);
+    final body = hasTotal ? '$percent%  ·  $gotMb / ${(total / (1024 * 1024)).toStringAsFixed(1)} MB' : '$gotMb MB downloaded';
+    await _plugin.show(
+      id: _updateProgressId,
+      title: 'Downloading Kitsu $version',
+      body: body,
+      notificationDetails: NotificationDetails(
+        android: AndroidNotificationDetails(
+          'update_progress',
+          'Update downloads',
+          channelDescription: 'Shows progress while downloading a Kitsu update',
+          importance: Importance.low,
+          priority: Priority.low,
+          onlyAlertOnce: true,
+          ongoing: true,
+          autoCancel: false,
+          showProgress: true,
+          maxProgress: 100,
+          progress: percent,
+          indeterminate: !hasTotal,
+        ),
+      ),
+    );
+  } catch (_) {}
+}
+
+/// Replaces the download progress notification when the update finishes or fails.
+Future<void> showUpdateDone(String version, {String? error}) async {
+  try {
+    await _initNotifications();
+    await _plugin.show(
+      id: _updateProgressId,
+      title: error == null ? 'Kitsu $version ready to install' : 'Update download failed',
+      body: error ?? 'Open the installer to finish updating.',
+      notificationDetails: _updateAvailableDetails,
+    );
+  } catch (_) {}
+}
+
 /// Asks Android for the right to show alerts. True when alerts can be shown.
 Future<bool> allowAlerts() async {
   await _initNotifications();

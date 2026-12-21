@@ -14,6 +14,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
+/// A subtitle file address that libmpv can load natively via `sub-add`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ExternalSub {
+    pub label: String,
+    pub language: String,
+    pub url: String,
+    pub referer: String,
+}
+
 /// What the Player screen needs to start.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StreamHandle {
@@ -49,6 +58,8 @@ pub struct Playback {
     /// Which stored video each open stream uses, and how many streams use it.
     stream_video: Mutex<HashMap<String, usize>>,
     video_users: Arc<Mutex<HashMap<usize, usize>>>,
+    /// Cached ffprobe metadata (duration, skew, audio tracks) per stream so audio switches don't re-probe.
+    probes: Mutex<HashMap<String, crate::server::transcode::StreamProbe>>,
 }
 
 impl Playback {
@@ -56,11 +67,19 @@ impl Playback {
         let saved = download_dir.with_file_name("saved");
         let server = StreamServer::start().await?;
         server.set_image_dir(download_dir.with_file_name("images"));
-        Ok(Self { downloads: crate::downloads::Downloads::new(db.clone(), saved), server, torrents: OnceCell::new(), download_dir, db, scans: Mutex::default(), titles: Mutex::default(), listings: Mutex::default(), hls_subs: Mutex::default(), downloaded: Mutex::default(), stream_video: Mutex::default(), video_users: Arc::default() })
+        Ok(Self { downloads: crate::downloads::Downloads::new(db.clone(), saved), server, torrents: OnceCell::new(), download_dir, db, scans: Mutex::default(), titles: Mutex::default(), listings: Mutex::default(), hls_subs: Mutex::default(), downloaded: Mutex::default(), stream_video: Mutex::default(), video_users: Arc::default(), probes: Mutex::default() })
     }
 
     /// Opens a pasted magnet, HLS embed, or URL for one episode. The torrent engine starts only for magnets.
     pub async fn open_stream(&self, anime_id: u32, episode: u32, input: &str) -> Result<StreamHandle> {
+        let opened = self.open_input(anime_id, episode, input).await;
+        if opened.is_err() {
+            crate::consumet::forget_link(input);
+        }
+        opened
+    }
+
+    async fn open_input(&self, anime_id: u32, episode: u32, input: &str) -> Result<StreamHandle> {
         let entry = match parse_link(input)? {
             Link::Url(url) => {
                 // A video saved to the phone plays from there, with no internet.
@@ -187,25 +206,58 @@ impl Playback {
         (crate::server::StreamSource::len(&source) == len.parse::<u64>().ok()?).then_some(source)
     }
 
-    /// The subtitle scan of a stream. It starts the first time the player asks, and only for mkv videos.
+    /// The subtitle scan of a stream. It starts the first time the player asks, for mkv or extensionless binary streams (e.g. pengu.uk).
     fn scan(&self, stream_id: &str) -> Option<Arc<Scan>> {
-        // Movies and TV only stream: the file is never read in the background. Their subtitles come from the addon.
-        if self.titles.lock().unwrap_or_else(|e| e.into_inner()).contains_key(stream_id) {
-            return None;
-        }
         let mut scans = self.scans.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(scan) = scans.get(stream_id) {
             return Some(scan.clone());
         }
-        let source = self.server.get(stream_id).filter(|s| s.content_type().contains("matroska"))?;
+        let source = self.server.get(stream_id).filter(|s| {
+            let ct = s.content_type();
+            ct.contains("matroska") || ct.contains("octet-stream")
+        })?;
         let scan = Scan::start(source);
         scans.insert(stream_id.to_string(), scan.clone());
         Some(scan)
     }
 
-    /// Subtitle tracks for a stream: embedded MKV tracks, HLS VTT tracks, or OpenSubtitles for Cinema.
+    /// External subtitle URLs for `libmpv` (`sub-add`): HLS VTT tracks, saved `local:` tracks,
+    /// or OpenSubtitles v3 fallback when `include_fallback` is true (no embedded tracks found).
+    pub async fn subtitle_urls(&self, stream_id: &str, include_fallback: bool) -> Vec<ExternalSub> {
+        let hls = self.hls_subs.lock().unwrap_or_else(|e| e.into_inner()).get(stream_id).cloned();
+        if let Some(subs) = hls {
+            return subs
+                .into_iter()
+                .map(|s| {
+                    let url = s.url.strip_prefix("local:").map(str::to_owned).unwrap_or(s.url);
+                    ExternalSub { label: s.label, language: s.language, url, referer: s.referer }
+                })
+                .collect();
+        }
+        if !include_fallback {
+            return Vec::new();
+        }
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut out = Vec::new();
+        for l in self.outside(stream_id).await {
+            let nth = seen.entry(l.language.clone()).or_insert(0);
+            *nth += 1;
+            let base = readable_name(None, &l.language);
+            let label = if *nth == 1 { base } else { format!("{base} {nth}") };
+            out.push(ExternalSub { label, language: l.language, url: l.url, referer: String::new() });
+        }
+        out
+    }
+
+    /// Subtitle tracks for a stream: embedded MKV tracks and HLS VTT tracks first.
+    /// Only falls back to OpenSubtitles v3 when the stream has no built-in tracks
+    /// (for example when PixelDrain returns 403 `max_concurrent_downloads` to the MKV scan).
     pub async fn subtitle_tracks(&self, stream_id: &str) -> Vec<SubTrack> {
-        let mut tracks = self.scan(stream_id).map(|s| s.tracks()).unwrap_or_default();
+        let scan = self.scan(stream_id);
+        let mut tracks = scan.as_ref().map(|s| s.tracks()).unwrap_or_default();
+        if !tracks.is_empty() {
+            return tracks;
+        }
         let hls = self.hls_subs.lock().unwrap_or_else(|e| e.into_inner()).get(stream_id).cloned();
         if let Some(subs) = hls {
             for (i, s) in subs.iter().enumerate() {
@@ -217,9 +269,13 @@ impl Playback {
             }
             return tracks;
         }
+        if let Some(s) = scan {
+            if !s.cues(0, 0).done {
+                return Vec::new();
+            }
+        }
         let mut seen: HashMap<String, usize> = HashMap::new();
         for (i, l) in self.outside(stream_id).await.iter().enumerate() {
-            // A second file in the same language is numbered, so they can be told apart.
             let nth = seen.entry(l.language.clone()).or_insert(0);
             *nth += 1;
             let base = readable_name(None, &l.language);
@@ -269,7 +325,6 @@ impl Playback {
         CuePage { cues: all.iter().skip(from).cloned().collect(), done: true }
     }
 
-    /// Outside subtitles for a stream, looked up once. Empty on failure or for anime.
     async fn outside(&self, stream_id: &str) -> Vec<Listing> {
         if let Some(found) = self.listings.lock().unwrap_or_else(|e| e.into_inner()).get(stream_id) {
             return found.clone();
@@ -279,6 +334,18 @@ impl Playback {
         let found = lookup_outside(id, number, release.as_deref()).await;
         self.listings.lock().unwrap_or_else(|e| e.into_inner()).insert(stream_id.to_string(), found.clone());
         found
+    }
+
+    async fn cached_probe(&self, stream_id: &str) -> crate::server::transcode::StreamProbe {
+        if let Some(p) = self.probes.lock().unwrap_or_else(|e| e.into_inner()).get(stream_id).cloned() {
+            return p;
+        }
+        let url = format!("http://127.0.0.1:{}/stream/{stream_id}", self.server.port());
+        let p = crate::server::transcode::probe(&url).await;
+        if p.duration.is_some() || !p.tracks.is_empty() {
+            self.probes.lock().unwrap_or_else(|e| e.into_inner()).insert(stream_id.to_string(), p.clone());
+        }
+        p
     }
 
     /// Plays the stream with its sound converted to AAC. Needs ffmpeg.
@@ -291,10 +358,9 @@ impl Playback {
             return Err(CoreError::new(ErrorKind::NotFound, "Sound conversion needs ffmpeg, which was not found"));
         }
         let port = self.server.port();
-        let duration = crate::server::transcode::duration(&format!("http://127.0.0.1:{port}/stream/{stream_id}")).await;
-        let duration = duration.ok_or_else(|| CoreError::new(ErrorKind::Invalid, "Could not read the length of this video"))?;
-        let skew_ms = crate::server::transcode::skew_ms(&format!("http://127.0.0.1:{port}/stream/{stream_id}")).await;
-        Ok(AudioFallback { url: format!("http://127.0.0.1:{port}/audio/{stream_id}"), duration, skew_ms })
+        let probe = self.cached_probe(stream_id).await;
+        let duration = probe.duration.ok_or_else(|| CoreError::new(ErrorKind::Invalid, "Could not read the length of this video"))?;
+        Ok(AudioFallback { url: format!("http://127.0.0.1:{port}/audio/{stream_id}"), duration, skew_ms: probe.skew_ms })
     }
 
     /// Opening and ending times marked inside the video file itself. Empty when the file has no such chapters.
@@ -321,7 +387,7 @@ impl Playback {
         if self.server.get(stream_id).is_none() {
             return Vec::new();
         }
-        crate::server::transcode::audio_tracks(&format!("http://127.0.0.1:{}/stream/{stream_id}", self.server.port())).await
+        self.cached_probe(stream_id).await.tracks
     }
 
     /// Stops a stream. With `delete_files`, the downloaded video is deleted too once nothing else uses it.
@@ -330,6 +396,7 @@ impl Playback {
         self.titles.lock().unwrap_or_else(|e| e.into_inner()).remove(stream_id);
         self.listings.lock().unwrap_or_else(|e| e.into_inner()).remove(stream_id);
         self.hls_subs.lock().unwrap_or_else(|e| e.into_inner()).remove(stream_id);
+        self.probes.lock().unwrap_or_else(|e| e.into_inner()).remove(stream_id);
         // A video that finished downloading is remembered (unless we're about to delete it).
         if !delete_files {
             if let Some((key, path)) = self.server.get(stream_id).and_then(|s| s.finished_file()) {
@@ -567,17 +634,11 @@ mod tests {
     }
 }
 
-/// Outside subtitle files for a movie or episode: the movie addon first, OpenSubtitles when it has none.
+/// Outside subtitle fallback for a movie or episode: queries OpenSubtitles v3 directly
+/// (skipping Pengu's `/subtitles` endpoint which frequently times out).
 pub(crate) async fn lookup_outside(id: u32, number: u32, release: Option<&str>) -> Vec<Listing> {
     let (season, episode) = split_episode(number);
-    let mut found = Vec::new();
-    if let Some(base) = crate::stremio_http::parse_addon_urls(crate::consumet::default_cinema_addon()).first() {
-        found = opensubs::list_at(&format!("{base}/subtitles"), &imdb_id(id), season, episode, release, std::time::Duration::from_secs(50)).await.unwrap_or_default();
-    }
-    if found.is_empty() {
-        found = opensubs::list(&imdb_id(id), season, episode, release).await.unwrap_or_default();
-    }
-    found
+    opensubs::list(&imdb_id(id), season, episode, release).await.unwrap_or_default()
 }
 
 /// The release name in a magnet link (`dn=`), used to pick subtitles made for the same release.

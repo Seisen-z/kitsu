@@ -98,7 +98,7 @@ class _Card extends StatelessWidget {
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    Art(art, alignment: Alignment.topCenter),
+                    Art(art, alignment: Alignment.topCenter, preview: a['cover_url'] as String?),
                     const DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, stops: [0.4, 1], colors: [Color(0x00000000), Color(0xCC000000)]))),
                     const Center(child: Icon(Icons.play_arrow_rounded, size: 34, color: Color(0xE6FFFFFF))),
                     if (!isMovie(a)) Positioned(left: 10, bottom: 10, child: Text(episodeLabel(episode, cinema: isCinema(a)), style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600))),

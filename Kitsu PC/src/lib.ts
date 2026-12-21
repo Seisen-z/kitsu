@@ -1,24 +1,18 @@
 import type { AnimeSummary, Candidate, Progress } from "./types";
 
-// Fallback poster art when a cover is missing (tokens: poster gradients).
-const POSTER_GRADIENTS = [
-  ["0.45 0.17 23", "0.2 0 0"],
-  ["0.38 0.12 23", "0.18 0 0"],
-  ["0.34 0 0", "0.17 0 0"],
-  ["0.5 0.2 23", "0.22 0.03 23"],
-  ["0.3 0 0", "0.16 0 0"],
-  ["0.42 0.14 23", "0.19 0 0"],
-];
-
-export function posterGradient(anime: Pick<AnimeSummary, "id">): string {
-  const [a, b] = POSTER_GRADIENTS[anime.id % POSTER_GRADIENTS.length];
-  return `linear-gradient(160deg, oklch(${a}), oklch(${b}))`;
+/** A soft, blurry-looking stand-in in the cover's own colour, or plain dark grey when it is not known. */
+function softShade(color: string | null | undefined): string {
+  const tone = color ? `color-mix(in oklch, ${color} 45%, oklch(0.2 0 0))` : "oklch(0.27 0 0)";
+  return `radial-gradient(120% 90% at 50% 35%, ${tone} 0%, oklch(0.18 0 0) 100%)`;
 }
 
-/** Hero gradient from the cover's own color, or the default hero gradient. */
+/** What shows behind a picture before it arrives. */
+export function posterGradient(anime: Partial<Pick<AnimeSummary, "cover_color">>): string {
+  return softShade(anime.cover_color);
+}
+
 export function heroGradient(color: string | null): string {
-  if (!color) return "linear-gradient(155deg, oklch(0.5 0.2 23) 0%, oklch(0.3 0.08 23) 55%, oklch(0.18 0 0) 100%)";
-  return `linear-gradient(155deg, color-mix(in oklch, ${color} 80%, white) 0%, color-mix(in oklch, ${color} 55%, black) 55%, color-mix(in oklch, ${color} 25%, black) 100%)`;
+  return softShade(color);
 }
 
 export function clock(seconds: number): string {

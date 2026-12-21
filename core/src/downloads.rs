@@ -172,11 +172,7 @@ impl Downloads {
                 });
             }
         }
-        if let Some((id, _)) = key.split_once(':').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b))) {
-            if crate::cinema::is_cinema(id) {
-                tokio::spawn(save_cinema_subtitles(id, episode, entry_magnet, self.folder()));
-            }
-        }
+        let _ = entry_magnet;
         self.spawn(engine, key);
         Ok(())
     }
@@ -481,6 +477,11 @@ async fn download_hls_to_disk(target: HlsDownloadTarget, folder: &std::path::Pat
     };
     let (res, master_url) = hls::fetch_with_edges(&m3u8, &referer, &edges).await?;
     let master_text = res.text().await.map_err(|e| CoreError::new(ErrorKind::Network, e.to_string()))?;
+    for sub in hls::extract_m3u8_subtitles(&master_text, &master_url, &referer) {
+        if !subtitles.iter().any(|s| s.url == sub.url) {
+            subtitles.push(sub);
+        }
+    }
     let (playlist_text, playlist_url) = match hls::pick_variant(&master_text, &master_url, want) {
         Some(variant_url) => {
             let (r, final_url) = hls::fetch_with_edges(&variant_url, &referer, &edges).await?;
@@ -518,21 +519,39 @@ async fn download_hls_to_disk(target: HlsDownloadTarget, folder: &std::path::Pat
     tokio::fs::rename(&part, &final_path).await.map_err(|e| CoreError::new(ErrorKind::Storage, e.to_string()))?;
     // A playlist that points into the saved file by byte range. Players cannot open a bare .ts file, but they play this.
     let _ = tokio::fs::write(final_path.with_extension("ts.m3u8"), vod_playlist(&lens, &durations)).await;
-    save_subtitles(&subtitles, folder, file_hash, &final_path).await;
+    save_subtitles(&subtitles, &edges, folder, file_hash, &final_path).await;
     Ok(final_path)
 }
 
 /// Keeps the stream's subtitle tracks beside the saved video, so they show with no internet. A track that
 /// cannot be fetched is skipped, and never fails the download.
-async fn save_subtitles(subs: &[hls::HlsSubtitle], folder: &std::path::Path, file_hash: &str, video: &std::path::Path) {
+async fn save_subtitles(subs: &[hls::HlsSubtitle], edges: &[String], folder: &std::path::Path, file_hash: &str, video: &std::path::Path) {
     let mut kept = Vec::new();
     for (i, sub) in subs.iter().enumerate() {
-        let Ok(text) = hls::get_text(&sub.url, &sub.referer).await else { continue };
-        if hls::parse_vtt(&text).is_empty() {
+        let fetched = match hls::fetch_with_edges(&sub.url, &sub.referer, edges).await {
+            Ok((res, _)) => res.text().await.ok(),
+            Err(_) => hls::get_text(&sub.url, &sub.referer).await.ok(),
+        };
+        let Some(text) = fetched else { continue };
+        let vtt_text = if text.trim_start().starts_with("#EXTM3U") {
+            let mut combined = String::from("WEBVTT\n\n");
+            for seg_url in hls::segment_urls(&text, &sub.url) {
+                if let Ok((r, _)) = hls::fetch_with_edges(&seg_url, &sub.referer, edges).await {
+                    if let Ok(part) = r.text().await {
+                        combined.push_str(&part);
+                        combined.push_str("\n\n");
+                    }
+                }
+            }
+            combined
+        } else {
+            text
+        };
+        if hls::parse_vtt(&vtt_text).is_empty() {
             continue;
         }
         let name = format!("{file_hash}.sub{i}.vtt");
-        if tokio::fs::write(folder.join(&name), text).await.is_ok() {
+        if tokio::fs::write(folder.join(&name), vtt_text).await.is_ok() {
             kept.push(serde_json::json!({ "label": sub.label, "language": sub.language, "file": name }));
         }
     }
@@ -577,38 +596,6 @@ fn remove_subtitle_index(index: &std::path::Path) {
         }
     }
     let _ = std::fs::remove_file(index);
-}
-
-/// Movie and show subtitles come from a lookup online, so they are fetched when the download starts and kept
-/// beside it. The saved video then shows them with no internet.
-async fn save_cinema_subtitles(id: u32, episode: u32, magnet: String, folder: PathBuf) {
-    let Some(hash) = storage_key(&magnet).map(|k| k.replace(':', "_")) else { return };
-    let index = folder.join(format!("{hash}.subs.json"));
-    if !subtitles_in(&index).is_empty() {
-        return;
-    }
-    let _ = tokio::fs::create_dir_all(&folder).await;
-    let found = crate::play::lookup_outside(id, episode, crate::play::release_name(&magnet).as_deref()).await;
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    let mut kept = Vec::new();
-    for (i, l) in found.iter().enumerate() {
-        let Ok(cues) = crate::opensubs::fetch(&l.url).await else { continue };
-        if cues.is_empty() {
-            continue;
-        }
-        let nth = seen.entry(l.language.clone()).or_insert(0);
-        *nth += 1;
-        let base = crate::subtitles::readable_name(None, &l.language);
-        let label = if *nth == 1 { base } else { format!("{base} {nth}") };
-        let name = format!("{hash}.cc{i}.json");
-        let Ok(body) = serde_json::to_string(&cues) else { continue };
-        if tokio::fs::write(folder.join(&name), body).await.is_ok() {
-            kept.push(json!({ "label": label, "language": l.language, "file": name }));
-        }
-    }
-    if !kept.is_empty() {
-        let _ = tokio::fs::write(&index, serde_json::Value::Array(kept).to_string()).await;
-    }
 }
 
 /// A VOD playlist over one saved file: every segment is a byte range of it. `{URL}` is filled in when it is served.

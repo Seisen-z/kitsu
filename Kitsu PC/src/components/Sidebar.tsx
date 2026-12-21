@@ -1,3 +1,5 @@
+import { clearAlertCount, useAlertCount } from "../alerts";
+import { useDownloads } from "../downloads";
 import { useNav, type Route } from "../nav";
 import { Icon, type IconName } from "./Icon";
 
@@ -38,6 +40,9 @@ function owner(name: Route["name"]): Route["name"] {
 function Section({ title, items }: { title: string; items: Item[] }) {
   const nav = useNav();
   const active = owner(nav.route.name);
+  const { items: downloads } = useDownloads();
+  const ongoingDownloads = downloads.filter((d) => d.state === "starting" || d.state === "downloading").length;
+  const unreadAlerts = useAlertCount();
   return (
     <div className="flex flex-col gap-0.5">
       <div className="px-3 pb-1.5 text-caption text-text-muted">{title}</div>
@@ -46,17 +51,31 @@ function Section({ title, items }: { title: string; items: Item[] }) {
         const on =
           route.name === active &&
           (route.name === "info" ? here.name === "info" && here.page === route.page : route.name === "cinema" ? here.name === "cinema" && here.kind === route.kind : true);
+        const badge =
+          route.name === "downloads"
+            ? ongoingDownloads
+            : route.name === "latest"
+              ? unreadAlerts
+              : 0;
         return (
           <button
             key={label}
-            onClick={() => nav.tab(route)}
+            onClick={() => {
+              if (route.name === "latest") clearAlertCount();
+              nav.tab(route);
+            }}
             aria-current={on ? "page" : undefined}
             className={`flex h-10 items-center gap-3 rounded-s px-3 text-body transition duration-fast ease-snap hover:opacity-85 active:scale-[0.97] ${
               on ? "bg-selected font-semibold text-text" : "font-medium text-text-muted"
             }`}
           >
             <Icon name={icon} size={18} />
-            {label}
+            <span className="flex-1 text-left">{label}</span>
+            {badge > 0 && (
+              <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-accent px-1.5 text-[11px] font-bold leading-none text-white tabular-nums">
+                {badge > 99 ? "99+" : badge}
+              </span>
+            )}
           </button>
         );
       })}

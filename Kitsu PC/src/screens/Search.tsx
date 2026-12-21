@@ -38,9 +38,17 @@ function Select({ name, value, options, onChange }: {
 }
 
 /** The Series screen: every show, filtered and sorted. */
-export function Search({ initialQuery = "" }: { initialQuery?: string }) {
+export function Search({ initialQuery = "", scope = "anime" }: { initialQuery?: string; scope?: "anime" | "animeMovies" | "movies" | "shows" }) {
   const nav = useNav();
-  const [filters, setFilters] = useState<Filters>({ query: initialQuery, season: null, year: null, genre: null, format: null, sort: null });
+  const isCinemaScope = scope === "movies" || scope === "shows";
+  const [filters, setFilters] = useState<Filters>({
+    query: initialQuery,
+    season: null,
+    year: null,
+    genre: null,
+    format: scope === "animeMovies" ? "MOVIE" : null,
+    sort: null,
+  });
   const [applied, setApplied] = useState(filters);
   const [showFilters, setShowFilters] = useState(false);
 
@@ -50,7 +58,16 @@ export function Search({ initialQuery = "" }: { initialQuery?: string }) {
     return () => clearTimeout(t);
   }, [filters]);
 
-  const list = usePaged((p) => api.search(applied, p), [applied], 24);
+  const list = usePaged(
+    (p) =>
+      scope === "movies"
+        ? api.cinemaCatalog("Movie", "Popular", null, applied.query, p)
+        : scope === "shows"
+          ? api.cinemaCatalog("Series", "Popular", null, applied.query, p)
+          : api.search(applied, p),
+    [applied, scope],
+    24,
+  );
   const set = <K extends keyof Filters>(k: K, v: Filters[K]) => setFilters((f) => ({ ...f, [k]: v }));
   const active = [filters.season, filters.year, filters.genre, filters.format].filter(Boolean).length;
 
@@ -60,18 +77,22 @@ export function Search({ initialQuery = "" }: { initialQuery?: string }) {
         title={applied.query ? `Results for "${applied.query}"` : "Series"}
         subtitle={applied.query ? undefined : "Browse every show"}
       >
-        <select
-          aria-label="Sort"
-          value={filters.sort ?? ""}
-          onChange={(e) => set("sort", (e.target.value || null) as Sort | null)}
-          className={FIELD}
-        >
-          <option value="">Sort: Default</option>
-          {SORTS.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
-        </select>
-        <Button variant="secondary" icon="filter" className="h-10 px-4 text-body" onClick={() => setShowFilters((v) => !v)} aria-expanded={showFilters}>
-          Filters{active > 0 ? ` (${active})` : ""}
-        </Button>
+        {!isCinemaScope && (
+          <>
+            <select
+              aria-label="Sort"
+              value={filters.sort ?? ""}
+              onChange={(e) => set("sort", (e.target.value || null) as Sort | null)}
+              className={FIELD}
+            >
+              <option value="">Sort: Default</option>
+              {SORTS.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+            </select>
+            <Button variant="secondary" icon="filter" className="h-10 px-4 text-body" onClick={() => setShowFilters((v) => !v)} aria-expanded={showFilters}>
+              Filters{active > 0 ? ` (${active})` : ""}
+            </Button>
+          </>
+        )}
       </PageHeader>
 
       {showFilters && (

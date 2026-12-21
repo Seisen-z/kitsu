@@ -135,7 +135,7 @@ class _Header extends StatelessWidget {
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    Art(banner, alignment: Alignment.topCenter),
+                    Art(banner, alignment: Alignment.topCenter, preview: item['cover_url'] as String?),
                     const DecoratedBox(
                       decoration: BoxDecoration(
                         gradient: LinearGradient(
@@ -187,7 +187,7 @@ class _Info extends StatelessWidget {
   final Json details;
   final int id;
 
-  List<String> _names(String key) => (details[key] as List<dynamic>? ?? const []).cast<String>().take(6).toList();
+  List<String> _names(String key) => (details[key] as List<dynamic>? ?? const []).cast<String>().toList();
 
   Widget _row(String label, Widget value) => Padding(
         padding: const EdgeInsets.only(bottom: 10),

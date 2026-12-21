@@ -9,7 +9,7 @@
   }
   body {
     margin: 0;
-    background: var(--color-bg);
+    background: transparent;
     color: var(--color-text);
     font-family: var(--font-body);
     font-size: 15px;

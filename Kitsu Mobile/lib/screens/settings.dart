@@ -6,6 +6,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../alerts.dart';
 import '../core.dart';
 import '../theme.dart';
+import '../update_dialog.dart';
 import '../updates.dart';
 import 'info.dart';
 import '../widgets/settings_parts.dart';
@@ -121,6 +122,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _install() async {
     final u = update;
     if (u == null) return;
+    if (u.isApk) return runInAppUpdate(context, u);
     final ok = await launchUrl(Uri.parse(u.url), mode: LaunchMode.externalApplication);
     if (!ok && mounted) _say('Could not open the download link');
   }

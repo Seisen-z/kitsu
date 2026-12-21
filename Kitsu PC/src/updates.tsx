@@ -1,6 +1,7 @@
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { getVersion } from "@tauri-apps/api/app";
 import { useEffect, useMemo, useState } from "react";
+import { announce } from "./alerts";
 import { api } from "./api";
 import { Button } from "./components/ui";
 
@@ -37,6 +38,12 @@ export async function checkForUpdate(): Promise<void> {
     void pending?.close().catch(() => {});
     pending = update;
     set({ phase: "available", version: update.version });
+    void api.getSetting("notified_update_version").catch(() => null).then((seen) => {
+      if (seen !== update.version) {
+        announce("Kitsu update available", `Version ${update.version} is ready to install.`);
+        void api.setSetting("notified_update_version", update.version).catch(() => {});
+      }
+    });
   } catch (e) {
     set({ phase: "failed", message: e instanceof Error ? e.message : String(e) });
   }

@@ -3,7 +3,7 @@ import type { AnimeSummary } from "./types";
 
 export type Route =
   | { name: "home" }
-  | { name: "search"; query?: string }
+  | { name: "search"; query?: string; scope?: "anime" | "animeMovies" | "movies" | "shows" }
   | { name: "watchlist" }
   | { name: "downloads" }
   | { name: "movies" }

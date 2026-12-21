@@ -1,15 +1,16 @@
+import { BlurImg } from "../components/BlurImg";
 import { listen } from "@tauri-apps/api/event";
-import Hls from "hls.js";
+import { command, destroy, init, observeProperties, setProperty, type MpvObservableProperty } from "tauri-plugin-libmpv-api";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, cached, toCoreError } from "../api";
+import { api, toCoreError } from "../api";
 import { Icon } from "../components/Icon";
-import { ControlButton, Popover, PopoverTitle, Row, Slider, Switch, Choice } from "../components/player/parts";
-import { savedMirror, saveMirror } from "../mirror";
-import { byCodec, getCodec } from "../codec";
 import { LogoLoader } from "../components/LogoLoader";
+import { Choice, ControlButton, Popover, PopoverTitle, Row, Slider, Switch } from "../components/player/parts";
 import { Button } from "../components/ui";
+import { byCodec, getCodec } from "../codec";
 import { useAsync } from "../hooks";
-import { autoOrder, autoState, isAuto, clock, episodeName, episodeShort, isCinema, posterGradient } from "../lib";
+import { autoOrder, autoState, clock, episodeName, episodeShort, isAuto, isCinema, posterGradient } from "../lib";
+import { savedMirror, saveMirror } from "../mirror";
 import { useNav } from "../nav";
 import type { AnimeSummary, Candidate, CoreError, SkipTimes, StreamHandle } from "../types";
 import { usePlayerPrefs, type Fit, type SubSize, type SubStyle } from "./playerPrefs";
@@ -21,12 +22,49 @@ const HIDE_AFTER_MS = 3000;
 const SHORTCUTS: [string, string][] = [
   ["Play or pause", "Space"], ["Back 10 seconds", "←"], ["Forward 10 seconds", "→"], ["Volume up", "↑"],
   ["Volume down", "↓"], ["Mute", "M"], ["Full screen", "F"], ["Video stats", "D"], ["Screenshot", "S"],
-  ["Picture-in-picture", "I"], ["Leave player", "Esc"],
+  ["Subtitle earlier", "Z"], ["Subtitle later", "X"], ["Leave player", "Esc"],
 ];
 
-type Menu = "episodes" | "audio" | "settings" | "more" | null;
+const OBSERVED_PROPERTIES = [
+  ["pause", "flag"],
+  ["time-pos", "double", "none"],
+  ["duration", "double", "none"],
+  ["demuxer-cache-time", "double", "none"],
+  ["volume", "double", "none"],
+  ["mute", "flag"],
+  ["speed", "double", "none"],
+  ["aid", "node", "none"],
+  ["sid", "node", "none"],
+  ["vid", "node", "none"],
+  ["sub-visibility", "flag"],
+  ["eof-reached", "flag"],
+  ["track-list", "node", "none"],
+  ["video-params/w", "int64", "none"],
+  ["video-params/h", "int64", "none"],
+] as const satisfies MpvObservableProperty[];
 
-type Sub = "speed" | "mirror" | "quality" | "subs" | "sync" | "keys" | null;
+// Starting and stopping mpv run one after another, so a slow shutdown can never hit the next player.
+let mpvQueue: Promise<unknown> = Promise.resolve();
+function queued<T>(job: () => Promise<T>): Promise<T> {
+  const run = mpvQueue.then(job);
+  mpvQueue = run.catch(() => {});
+  return run;
+}
+const stopMpv = () => void queued(destroy).catch(() => {});
+
+type Menu = "episodes" | "audio" | "settings" | "more" | null;
+type Sub = "speed" | "quality" | "subs" | "keys" | null;
+
+interface MpvTrack {
+  id: number;
+  type: "video" | "audio" | "sub";
+  lang?: string;
+  title?: string;
+  selected?: boolean;
+  "demux-w"?: number;
+  "demux-h"?: number;
+  "demux-channel-count"?: number;
+}
 
 interface Props {
   anime: AnimeSummary;
@@ -34,66 +72,70 @@ interface Props {
   input: string;
 }
 
-const SUB_PX: Record<SubSize, number> = { small: 22, medium: 28, large: 36 };
+const SUB_SCALE: Record<SubSize, number> = { small: 0.75, medium: 1.0, large: 1.3 };
 
-/** Subtitle text with a dark outline, or on a dark box. `<i>` marks italics. */
-function SubLines({ lines, size, look }: { lines: { text: string }[]; size: SubSize; look: SubStyle }) {
-  const style =
-    look === "outline"
-      ? { fontSize: SUB_PX[size], WebkitTextStroke: `${Math.round(SUB_PX[size] / 6)}px black`, paintOrder: "stroke fill" as const }
-      : { fontSize: SUB_PX[size] };
-  return (
-    <>
-      {lines.map((l, i) => (
-        <span
-          key={i}
-          style={style}
-          className={`whitespace-pre-line text-center font-semibold leading-snug ${look === "box" ? "rounded-s bg-scrim/75 px-3 py-1" : ""}`}
-        >
-          {l.text.split(/(<\/?i>)/).reduce<{ italic: boolean; out: React.ReactNode[] }>(
-            (acc, part, n) => {
-              if (part === "<i>") acc.italic = true;
-              else if (part === "</i>") acc.italic = false;
-              else if (part) acc.out.push(acc.italic ? <i key={n}>{part}</i> : part);
-              return acc;
-            },
-            { italic: false, out: [] },
-          ).out}
-        </span>
-      ))}
-    </>
-  );
+function langLabel(code?: string, title?: string, id?: number): string {
+  const map: Record<string, string> = {
+    en: "English", eng: "English", ja: "Japanese", jpn: "Japanese", ko: "Korean", kor: "Korean",
+    zh: "Chinese", chi: "Chinese", zho: "Chinese", hi: "Hindi", hin: "Hindi",
+    es: "Spanish", spa: "Spanish", fr: "French", fre: "French", fra: "French",
+    de: "German", ger: "German", deu: "German", it: "Italian", ita: "Italian",
+    pt: "Portuguese", por: "Portuguese", ru: "Russian", rus: "Russian",
+    ar: "Arabic", ara: "Arabic", tr: "Turkish", tur: "Turkish", th: "Thai", tha: "Thai",
+    vi: "Vietnamese", vie: "Vietnamese", id: "Indonesian", ind: "Indonesian",
+  };
+  const c = (code ?? "").trim().toLowerCase();
+  const base = map[c] ?? (title?.trim() || (c && c !== "und" ? c.toUpperCase() : `Track ${id ?? 1}`));
+  return base;
 }
 
-const isEnglishTrack = (t: { language?: string; label?: string }) =>
-  (t.language ?? "").toLowerCase().startsWith("en") || (t.label ?? "").toLowerCase().includes("english");
-/** Every track, with English first, so English is the one to reach for. */
-const englishFirst = <T extends { language?: string; label?: string }>(list: T[]): T[] =>
-  [...list].sort((a, b) => Number(isEnglishTrack(b)) - Number(isEnglishTrack(a)));
-
-interface AudioTrackLike { label: string; language: string; enabled: boolean }
+function originFromCountry(country?: string | null): { code: string; name: string } | null {
+  const c = (country ?? "").toLowerCase();
+  if (!c) return null;
+  if (c.includes("korea")) return { code: "ko", name: "korean" };
+  if (c.includes("japan")) return { code: "ja", name: "japanese" };
+  if (c.includes("china") || c.includes("taiwan") || c.includes("hong kong")) return { code: "zh", name: "chinese" };
+  if (c.includes("india")) return { code: "hi", name: "hindi" };
+  if (c.includes("spain") || c.includes("mexico") || c.includes("argentina")) return { code: "es", name: "spanish" };
+  if (c.includes("france")) return { code: "fr", name: "french" };
+  if (c.includes("germany")) return { code: "de", name: "german" };
+  if (c.includes("italy")) return { code: "it", name: "italian" };
+  if (c.includes("thailand")) return { code: "th", name: "thai" };
+  if (c.includes("turkey")) return { code: "tr", name: "turkish" };
+  if (c.includes("russia")) return { code: "ru", name: "russian" };
+  if (c.includes("brazil") || c.includes("portugal")) return { code: "pt", name: "portuguese" };
+  if (c.includes("united states") || c.includes("united kingdom") || c.includes("canada") || c.includes("australia")) return { code: "en", name: "english" };
+  return null;
+}
 
 export function Player({ anime, episode, input: given }: Props) {
   const input = useMemo(() => given || (isCinema(anime) ? "" : savedMirror(anime.id, episode)), [anime, episode, given]);
   const nav = useNav();
-  const video = useRef<HTMLVideoElement>(null);
-  const handle = useRef<StreamHandle | null>(null);
   const root = useRef<HTMLDivElement>(null);
+  const handle = useRef<StreamHandle | null>(null);
+  const mpvReady = useRef(false);
   const hideTimer = useRef<number>(0);
   const toastTimer = useRef<number>(0);
-  const audioCtx = useRef<AudioContext | null>(null);
-  const gain = useRef<GainNode | null>(null);
-  const converting = useRef(false);
-  const hlsRef = useRef<Hls | null>(null);
-  const hlsLevelRef = useRef(-1);
   const activeInput = useRef(input);
+  const scrubbing = useRef(false);
+  const pendingSeek = useRef<number | null>(null);
+  const seekingTo = useRef<number | null>(null);
   const skipped = useRef({ intro: false, outro: false });
   const advanced = useRef(false);
-  const showSubsRef = useRef<(on: boolean, only?: TextTrack) => void>(() => {});
+  const gone = useRef(false);
+  const listed = useRef(false);
+  const autoAudioDone = useRef(false);
+  const autoSubDone = useRef(false);
+  const autoQualityDone = useRef(false);
+  const externalSubsLoaded = useRef(false);
+  const subDelayRef = useRef(0);
+  const timeRef = useRef(0);
+  const durationRef = useRef(0);
+  const playingRef = useRef(false);
+  const timing = useRef({ begin: performance.now(), stream: 0, loaded: 0 });
 
   const [prefs, setPrefs] = usePlayerPrefs();
   const [stream, setStream] = useState<StreamHandle | null>(null);
-  const timing = useRef({ begin: performance.now(), stream: 0, loaded: 0 });
   const [error, setError] = useState<CoreError | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [ready, setReady] = useState<number | null>(null);
@@ -105,10 +147,13 @@ export function Player({ anime, episode, input: given }: Props) {
   const [muted, setMuted] = useState(false);
   const [boost, setBoost] = useState(0);
   const [subsOn, setSubsOn] = useState(true);
-  const [subTrack, setSubTrack] = useState<TextTrack | null>(null);
-  const [lines, setLines] = useState<{ text: string; top: boolean }[]>([]);
+  const [subDelay, setSubDelay] = useState(0);
+  const [audioId, setAudioId] = useState<number | null>(null);
+  const [subId, setSubId] = useState<number | null>(null);
+  const [videoId, setVideoId] = useState<number | "auto">("auto");
+  const [mpvTracks, setMpvTracks] = useState<MpvTrack[]>([]);
+  const [videoSize, setVideoSize] = useState({ w: 0, h: 0 });
   const [showControls, setShowControls] = useState(true);
-  // Locked: the controls and keys do nothing until the lock is clicked.
   const [locked, setLocked] = useState(false);
   const lockedRef = useRef(false);
   lockedRef.current = locked;
@@ -116,30 +161,42 @@ export function Player({ anime, episode, input: given }: Props) {
   const [menu, setMenu] = useState<Menu>(null);
   const [sub, setSub] = useState<Sub>(null);
   const [stats, setStats] = useState(false);
-  const [, tick] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
   const [mirrorList, setMirrorList] = useState<Candidate[] | null>(null);
-  const mirrorRef = useRef<Candidate[] | null>(null);
-  mirrorRef.current = mirrorList;
-  const [hlsLevels, setHlsLevels] = useState<{ index: number; label: string }[]>([]);
-  const [hlsLevel, setHlsLevel] = useState(-1);
-  const [activeHlsLevel, setActiveHlsLevel] = useState(-1);
-  const [fileAudioTracks, setFileAudioTracks] = useState<{ index: number; language: string; label: string }[]>([]);
-  const [audioIdx, setAudioIdx] = useState(0);
-  const audioIdxRef = useRef(0);
-  const [hlsAudio, setHlsAudio] = useState<{ index: number; label: string; language: string }[]>([]);
-  const [hlsAudioIdx, setHlsAudioIdx] = useState(0);
+  const [aniSkip, setSkip] = useState<SkipTimes>({ intro: null, outro: null });
 
   const details = useAsync(() => api.details(anime.id), [anime.id]);
-  // The name of this episode, when the details know it.
   const episodeTitle = details.data?.episode_list.find((e) => e.number === episode)?.title ?? null;
   const malId = details.data?.mal_id ?? null;
-  const [aniSkip, setSkip] = useState<SkipTimes>({ intro: null, outro: null });
-  // Chapters inside the file ("Opening", "Ending") are exact for this video, so they win over AniSkip.
-  const [fileSkip, setFileSkip] = useState<SkipTimes>({ intro: null, outro: null });
-  const skip: SkipTimes = { intro: fileSkip.intro ?? aniSkip.intro, outro: fileSkip.outro ?? aniSkip.outro };
-  // Opening and ending times come from AniSkip. A show with no data gets no skip buttons.
-  // It is asked again once the video length is known, so AniSkip can match the cut being played.
+  const originLang = useMemo(() => originFromCountry(details.data?.country), [details.data?.country]);
+  const originLangRef = useRef(originLang);
+  originLangRef.current = originLang;
+
+  const audioPrefKey = `audio_pref:${anime.id}`;
+  const subPrefKey = `sub_pref:${anime.id}`;
+
+  const say = useCallback((text: string, ms = 2000) => {
+    setToast(text);
+    clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), ms);
+  }, []);
+
+  const audioTracks = useMemo(() => mpvTracks.filter((t) => t.type === "audio"), [mpvTracks]);
+  const subTracks = useMemo(() => mpvTracks.filter((t) => t.type === "sub"), [mpvTracks]);
+  const videoTracks = useMemo(() => {
+    const seen = new Set<string>();
+    return mpvTracks
+      .filter((t) => t.type === "video")
+      .sort((a, b) => (b["demux-h"] ?? 0) - (a["demux-h"] ?? 0))
+      .filter((t) => {
+        const key = (t["demux-h"] ?? 0) > 0 ? `${t["demux-h"]}p` : `Track ${t.id}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+  }, [mpvTracks]);
+
+  // AniSkip opening/ending times.
   const length = Math.round(duration);
   useEffect(() => {
     if (!length) setSkip({ intro: null, outro: null });
@@ -148,26 +205,8 @@ export function Player({ anime, episode, input: given }: Props) {
     api.skipTimes(malId, episode, length).then((t) => live && setSkip(t), () => {});
     return () => { live = false; };
   }, [malId, episode, length]);
-  useEffect(() => {
-    setFileSkip({ intro: null, outro: null });
-    if (!stream || !length) return;
-    let live = true;
-    let tries = 0;
-    // The subtitle scan keeps reading the file, so ask again until both songs are found (the ending is far in).
-    const look = () =>
-      api.fileSkipTimes(stream.stream_id).then(
-        (t) => {
-          if (!live) return;
-          setFileSkip(t);
-          if ((t.intro && t.outro) || ++tries >= 15) clearInterval(timer);
-        },
-        () => {},
-      );
-    const timer = setInterval(look, 10_000);
-    void look();
-    return () => { live = false; clearInterval(timer); };
-  }, [stream, length]);
-  // Series from the movie catalog have uneven season lengths, so the next episode comes from the list.
+
+  // Next/prev episode calculation.
   useEffect(() => {
     const list = details.data?.episode_list;
     if (!isCinema(anime) || !list) return;
@@ -175,6 +214,7 @@ export function Player({ anime, episode, input: given }: Props) {
     const next = list.slice(i + 1).find((e) => e.aired);
     setNextEp(i >= 0 && next ? next.number : null);
   }, [anime, details.data, episode]);
+
   const prevEp = (() => {
     if (!isCinema(anime)) return episode > 1 ? episode - 1 : null;
     const list = details.data?.episode_list ?? [];
@@ -183,107 +223,22 @@ export function Player({ anime, episode, input: given }: Props) {
   })();
   const total = anime.episodes ?? details.data?.episode_list.length ?? null;
 
-  const say = useCallback((text: string, ms = 2000) => {
-    setToast(text);
-    clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), ms);
-  }, []);
-
-  // Some releases use sound formats (AC3, EAC3, DTS) a browser cannot decode. The core then converts the sound
-  // with ffmpeg. That stream has no length of its own, so the video element is made to report the real
-  // time and length, and a seek outside what is loaded restarts the stream at that time.
-  const converted = useRef<{ url: string; duration: number; skew: number; offset: number; reload: (at: number, play: boolean) => Promise<void> } | null>(null);
-  // The sound timing chosen for a title is kept and applied every time it plays.
-  const syncKey = `sync-${anime.id}`;
-  const savedDelay = Number(localStorage.getItem(syncKey)) || 0;
-  const delayRef = useRef(savedDelay);
-  // Subtitles show exactly as the streaming source gives them, with no timing shift.
-  const subShift = useRef(0);
-  const [delayMs, setDelayMs] = useState(savedDelay);
-  const convert = useCallback(async () => {
-    const v = video.current;
-    if (!v || !stream || converted.current || converting.current) return;
-    const sid = stream.stream_id;
-    converting.current = true;
-    say("Converting the sound for this release", 4000);
-    try {
-      const fb = await api.audioFallback(sid);
-      if (handle.current?.stream_id !== sid || !video.current) return;
-      const el = video.current;
-      const state = { url: fb.url, duration: fb.duration, skew: fb.skew_ms, offset: 0, reload: (async () => {}) as (at: number, play: boolean) => Promise<void> };
-      const realTime = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "currentTime")!;
-      // The stream can only begin on a picture keyframe, so ask where that is and count time from there.
-      let loadId = 0;
-      const load = async (at: number, keepPlaying: boolean) => {
-        const id = ++loadId;
-        const from = await api.audioStart(sid, at).catch(() => at);
-        if (id !== loadId || handle.current?.stream_id !== sid || !video.current) return;
-        state.offset = from;
-        video.current.src = `${state.url}?start=${from}&delay=${delayRef.current + state.skew}&audio=${audioIdxRef.current}`;
-        if (keepPlaying) void video.current.play().catch(() => {});
-      };
-      Object.defineProperty(el, "currentTime", {
-        configurable: true,
-        get: () => (realTime.get!.call(el) as number) + state.offset,
-        set: (t: number) => {
-          const rel = t - state.offset;
-          const loaded = el.buffered.length ? el.buffered.end(el.buffered.length - 1) : 0;
-          if (rel >= 0 && rel < loaded - 1) realTime.set!.call(el, rel);
-          else void load(Math.max(0, Math.min(state.duration - 1, t)), !el.paused);
-        },
-      });
-      Object.defineProperty(el, "duration", { configurable: true, get: () => state.duration });
-      state.reload = load;
-      converted.current = state;
-      void load(el.currentTime, true);
-    } catch (e) {
-      say((e as { message?: string })?.message ?? "Could not convert the sound. Try again", 7000);
-    } finally {
-      converting.current = false;
-    }
-  }, [stream, say]);
-
-  // Moves the sound earlier or later against the picture. The core converts the sound again with the new timing.
-  const nudgeSound = useCallback(async (by: number) => {
-    const next = Math.max(-1000, Math.min(1000, delayRef.current + by));
-    delayRef.current = next;
-    setDelayMs(next);
-    localStorage.setItem(syncKey, String(next));
-    const v = video.current;
-    if (!v) return;
-    if (!converted.current) await convert();
-    else void converted.current.reload(v.currentTime, !v.paused);
-  }, [convert, syncKey]);
-
-  const pickAudioTrack = useCallback(async (index: number, label?: string) => {
-    audioIdxRef.current = index;
-    setAudioIdx(index);
-    if (label) say(`Audio: ${label}`);
-    const v = video.current;
-    if (!v) return;
-    if (!converted.current) await convert();
-    else void converted.current.reload(v.currentTime, !v.paused);
-  }, [convert, say]);
+  // Save watch progress periodically and on pause/leave.
+  const save = useCallback(() => {
+    if (!durationRef.current || !isFinite(durationRef.current)) return;
+    api.saveProgress(anime.id, episode, timeRef.current, durationRef.current).catch(() => {});
+  }, [anime.id, episode]);
 
   useEffect(() => {
-    audioIdxRef.current = 0;
-    setAudioIdx(0);
-    setFileAudioTracks([]);
-    if (!stream || stream.url.includes(".m3u8")) return;
-    let live = true;
-    api.audioTracks(stream.stream_id).then((list) => {
-      if (!live || list.length === 0) return;
-      setFileAudioTracks(list);
-      // English plays by default. A file whose first sound is another language is switched to its English one.
-      const eng = list.find(isEnglishTrack);
-      if (eng && eng.index !== 0 && list.length > 1) void pickAudioTrack(eng.index);
-    }, () => {});
-    return () => { live = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stream]);
+    const timer = setInterval(() => {
+      if (playingRef.current) save();
+    }, SAVE_EVERY_MS);
+    return () => {
+      clearInterval(timer);
+      save();
+    };
+  }, [save]);
 
-  // Once something plays, the title joins the Watching list so it shows under "Last watched".
-  const listed = useRef(false);
   useEffect(() => {
     if (playing && !listed.current) {
       listed.current = true;
@@ -291,185 +246,226 @@ export function Player({ anime, episode, input: given }: Props) {
     }
   }, [playing, anime]);
 
-  // Discord: show what is playing, with the time it has been going, and clear it when the player closes.
+  // Discord Rich Presence.
   useEffect(() => {
     if (!stream) return;
     let live = true;
     void api.getSetting("discord_presence").then((on) => {
       if (!live || on === "off") return;
-      const v = video.current;
       const label = episodeName(anime, episode);
-      if (playing && v) api.setPresence(anime.title, label, anime.cover_url, Math.floor(Date.now() / 1000 - v.currentTime)).catch(() => {});
-      else if (!playing && v?.duration) api.setPresence(anime.title, `${label} (paused)`, anime.cover_url, null).catch(() => {});
+      if (playing) api.setPresence(anime.title, label, anime.cover_url, Math.floor(Date.now() / 1000 - timeRef.current)).catch(() => {});
+      else if (durationRef.current > 0) api.setPresence(anime.title, `${label} (paused)`, anime.cover_url, null).catch(() => {});
     }, () => {});
-    return () => {
-      live = false;
-    };
+    return () => { live = false; };
   }, [playing, stream, anime, episode]);
   useEffect(() => () => void api.clearPresence().catch(() => {}), []);
 
-  // Pause and clear Discord presence when the user closes to the tray.
   useEffect(() => {
     const off = listen("kitsu://hide-to-tray", () => {
-      video.current?.pause();
+      if (mpvReady.current) void setProperty("pause", true).catch(() => {});
       void api.clearPresence().catch(() => {});
     });
+    return () => { void off.then((f) => f()); };
+  }, []);
+
+  useEffect(() => {
+    gone.current = false;
     return () => {
-      void off.then((f) => f());
+      gone.current = true;
+      clearTimeout(toastTimer.current);
+      clearTimeout(hideTimer.current);
     };
   }, []);
 
-  // Keep video volume synced if saved preferences load after loadedmetadata.
-  useEffect(() => {
-    if (video.current) video.current.volume = prefs.volume;
-  }, [prefs.volume, stream]);
+  const wake = useCallback(() => {
+    setShowControls(true);
+    clearTimeout(hideTimer.current);
+    hideTimer.current = window.setTimeout(() => {
+      if (playingRef.current) setShowControls(false);
+    }, HIDE_AFTER_MS);
+  }, []);
 
-  // Attach hls.js when playing an HLS (.m3u8) stream in WebView2/Chromium.
-  useEffect(() => {
-    const v = video.current;
-    if (!stream || !v || !stream.url.includes(".m3u8")) return;
-    if (Hls.isSupported()) {
-      const hls = new Hls({
-        lowLatencyMode: false,
-        capLevelToPlayerSize: false,
-        abrEwmaDefaultEstimate: 10_000_000,
-        // Load far ahead of the playhead (the white strip on the seek bar), and start fetching before play is pressed.
-        maxBufferLength: 120,
-        maxMaxBufferLength: 600,
-        maxBufferSize: 400 * 1000 * 1000,
-        startFragPrefetch: true,
-        backBufferLength: 30,
-        startLevel: -1,
-        playlistLoadPolicy: {
-          default: {
-            maxTimeToFirstByteMs: 60_000,
-            maxLoadTimeMs: 60_000,
-            timeoutRetry: { maxNumRetry: 2, retryDelayMs: 1000, maxRetryDelayMs: 4000 },
-            errorRetry: { maxNumRetry: 3, retryDelayMs: 1000, maxRetryDelayMs: 4000 },
-          },
-        },
-      });
-      hlsRef.current = hls;
-      hlsLevelRef.current = -1;
-      hls.loadSource(stream.url);
-      hls.attachMedia(v);
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        const seen = new Set<string>();
-        const levels = hls.levels
-          .map((lv, index) => {
-            const w = lv.width || 0;
-            const h = lv.height || 0;
-            const label =
-              w >= 3200 || h >= 2000 ? "2160p" :
-              w >= 2400 || h >= 1400 ? "1440p" :
-              w >= 1800 || h >= 1000 ? "1080p" :
-              w >= 1200 || h >= 700 ? "720p" :
-              w >= 800 || h >= 480 ? "480p" :
-              w >= 600 || h >= 360 ? "360p" :
-              h > 0 ? `${h}p` :
-              lv.bitrate ? `${Math.round(lv.bitrate / 1000)}k` : `Level ${index + 1}`;
-            return { index, label, rank: Math.max(w, h), bitrate: lv.bitrate || 0 };
-          })
-          .sort((a, b) => (b.rank - a.rank) || (b.bitrate - a.bitrate))
-          .filter((lv) => {
-            if (seen.has(lv.label)) return false;
-            seen.add(lv.label);
-            return true;
-          })
-          .map(({ index, label }) => ({ index, label }));
-        setHlsLevels(levels);
-        setHlsLevel(-1);
-      });
-      hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
-        const list = hls.audioTracks.map((t, index) => ({ index, label: t.name || t.lang || `Track ${index + 1}`, language: t.lang ?? "" }));
-        setHlsAudio(list);
-        // English by default, with no trip through the menu.
-        const eng = list.find(isEnglishTrack);
-        const want = eng ? eng.index : hls.audioTrack;
-        if (want >= 0 && want !== hls.audioTrack) hls.audioTrack = want;
-        setHlsAudioIdx(want >= 0 ? want : 0);
-      });
-      hls.on(Hls.Events.LEVEL_SWITCHED, (_ev, data) => {
-        setActiveHlsLevel(data.level);
-      });
-      hls.on(Hls.Events.ERROR, (_ev, data) => {
-        if (!data.fatal) return;
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          hls.startLoad();
-          if (hlsLevelRef.current >= 0) {
-            hls.currentLevel = hlsLevelRef.current;
-            hls.loadLevel = hlsLevelRef.current;
-          }
-        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          hls.recoverMediaError();
-          if (hlsLevelRef.current >= 0) {
-            hls.currentLevel = hlsLevelRef.current;
-            hls.loadLevel = hlsLevelRef.current;
-          }
-        } else {
-          setError({ kind: "Network", message: "Stream playback failed. Try another server." });
-        }
-      });
-      return () => {
-        hlsRef.current = null;
-        hlsLevelRef.current = -1;
-        hls.destroy();
-        setHlsAudio([]);
-        setHlsLevels([]);
-        setHlsLevel(-1);
-        setActiveHlsLevel(-1);
-      };
+  const toggle = useCallback(() => {
+    if (!mpvReady.current) return;
+    void setProperty("pause", playingRef.current).catch(() => {});
+  }, []);
+
+  const seekTo = useCallback((to: number) => {
+    if (!mpvReady.current || !durationRef.current) return;
+    const target = Math.max(0, Math.min(durationRef.current, to));
+    seekingTo.current = target;
+    timeRef.current = target;
+    setTime(target);
+    void command("seek", [target, "absolute"]).catch(() => {});
+  }, []);
+
+  const seekBy = useCallback((s: number) => {
+    if (durationRef.current) seekTo(timeRef.current + s);
+  }, [seekTo]);
+
+  const fullscreen = useCallback(() => {
+    if (document.fullscreenElement) void document.exitFullscreen();
+    else void root.current?.requestFullscreen();
+  }, []);
+
+  const leave = useCallback(() => {
+    gone.current = true;
+    save();
+    if (document.fullscreenElement) void document.exitFullscreen();
+    stopMpv();
+    nav.back();
+  }, [nav, save]);
+
+  const playEpisode = useCallback(async (n: number) => {
+    save();
+    const saved = savedMirror(anime.id, n);
+    if (saved) return nav.replace({ name: "player", anime, episode: n, input: saved });
+    say(`Finding ${episodeName(anime, n).toLowerCase()}`, 15000);
+    try {
+      const list = byCodec(await api.releases(anime, n), getCodec());
+      if (gone.current) return;
+      if (list[0]) return nav.replace({ name: "player", anime, episode: n, input: list[0].magnet });
+      say(`${episodeName(anime, n)} is not available yet`, 5000);
+    } catch (e) {
+      say((e as { message?: string })?.message ?? "Could not find the next episode", 5000);
     }
-    if (v.canPlayType("application/vnd.apple.mpegurl")) {
-      v.src = stream.url;
+  }, [anime, nav, save, say]);
+
+  const finish = useCallback(() => {
+    if (advanced.current) return;
+    advanced.current = true;
+    save();
+    void api.finishEpisode(anime.id, episode).catch(() => {});
+    if (prefs.autoNext && nextEp !== null) {
+      say(`Next: ${episodeName(anime, nextEp)}`);
+      void playEpisode(nextEp);
     }
-  }, [stream]);
+  }, [anime, episode, nextEp, playEpisode, prefs.autoNext, save, say]);
 
-  // A new stream is a new video: drop the time/length overrides and audio boost graph of the old one.
-  useEffect(() => {
-    if (!stream) return;
-    return () => {
-      const v = video.current;
-      if (v && converted.current) {
-        delete (v as { currentTime?: number }).currentTime;
-        delete (v as { duration?: number }).duration;
-      }
-      converted.current = null;
-      converting.current = false;
-      if (audioCtx.current) {
-        void audioCtx.current.close().catch(() => {});
-        audioCtx.current = null;
-        gain.current = null;
-      }
-    };
-  }, [stream]);
+  const applyVolume = useCallback((v: number, b = boost) => {
+    setPrefs({ volume: v });
+    setMuted(false);
+    if (!mpvReady.current) return;
+    void setProperty("mute", false).catch(() => {});
+    void setProperty("volume", Math.round(Math.max(0, Math.min(1, v)) * 100 * (1 + b * 0.5))).catch(() => {});
+  }, [boost, setPrefs]);
 
-  // Silent video: the picture plays but the sound could not be decoded. Checked twice, 5 seconds apart, while the
-  // video really plays, so a short stall or a seek is not mistaken for missing sound.
-  useEffect(() => {
-    // Movies and TV just stream as they are: no automatic sound conversion, so the picture never restarts or drifts.
-    if (!playing || converted.current || isCinema(anime)) return;
-    const silent = () => {
-      const v = video.current as (HTMLVideoElement & { webkitAudioDecodedByteCount?: number }) | null;
-      return !!v && !v.paused && !v.seeking && v.readyState >= 3 && v.currentTime > 2 && v.webkitAudioDecodedByteCount === 0;
-    };
-    let second = 0;
-    const first = window.setTimeout(() => {
-      if (!silent()) return;
-      second = window.setTimeout(() => silent() && void convert(), 5000);
-    }, 6000);
-    return () => {
-      clearTimeout(first);
-      clearTimeout(second);
-    };
-  }, [playing, stream, convert, anime]);
-  useEffect(() => () => clearTimeout(toastTimer.current), []);
+  const applyBoost = useCallback((b: number) => {
+    setBoost(b);
+    if (!mpvReady.current) return;
+    void setProperty("volume", Math.round(Math.max(0, Math.min(1, prefs.volume)) * 100 * (1 + b * 0.5))).catch(() => {});
+  }, [prefs.volume]);
 
-  // Open the stream through the core. If no source was passed (anime direct play), resolve the first server automatically.
+  const toggleMute = useCallback(() => {
+    if (!mpvReady.current) return;
+    const next = !muted;
+    setMuted(next);
+    void setProperty("mute", next).catch(() => {});
+  }, [muted]);
+
+  const applyFit = useCallback((fit: Fit) => {
+    setPrefs({ fit });
+    if (!mpvReady.current) return;
+    if (fit === "fill") {
+      void setProperty("keepaspect", false).catch(() => {});
+      void setProperty("panscan", 0).catch(() => {});
+    } else if (fit === "cover") {
+      void setProperty("keepaspect", true).catch(() => {});
+      void setProperty("panscan", 1).catch(() => {});
+    } else {
+      void setProperty("keepaspect", true).catch(() => {});
+      void setProperty("panscan", 0).catch(() => {});
+    }
+  }, [setPrefs]);
+
+  // Track ids must be sent to mpv as text: as a number the plugin passes a decimal, which mpv rejects.
+  const pickAudio = useCallback((t: MpvTrack, remember = true) => {
+    setAudioId(t.id);
+    if (mpvReady.current) void setProperty("aid", String(t.id)).catch(() => {});
+    if (remember) {
+      const val = t.lang?.trim()
+        ? `lang:${t.lang.trim().toLowerCase()}`
+        : t.title?.trim()
+          ? `label:${t.title.trim().toLowerCase()}`
+          : `idx:${t.id}`;
+      void api.setSetting(audioPrefKey, val).catch(() => {});
+    }
+    say(`Audio: ${langLabel(t.lang, t.title, t.id)}`);
+  }, [audioPrefKey, say]);
+
+  const pickSub = useCallback((t: MpvTrack | null, remember = true) => {
+    if (!t) {
+      setSubsOn(false);
+      if (mpvReady.current) void setProperty("sub-visibility", false).catch(() => {});
+      if (remember) void api.setSetting(subPrefKey, "off").catch(() => {});
+      return;
+    }
+    setSubId(t.id);
+    setSubsOn(true);
+    if (mpvReady.current) {
+      void setProperty("sid", String(t.id)).catch(() => {});
+      void setProperty("sub-visibility", true).catch(() => {});
+    }
+    if (remember) {
+      const label = langLabel(t.lang, t.title, t.id).toLowerCase();
+      const val = t.lang?.trim() ? `lang:${t.lang.trim().toLowerCase()}` : `label:${label}`;
+      void api.setSetting(subPrefKey, val).catch(() => {});
+    }
+  }, [subPrefKey]);
+
+  const toggleSubs = useCallback(() => {
+    if (subTracks.length === 0) return say("This video has no subtitles the player can show");
+    if (subsOn) pickSub(null, true);
+    else pickSub(subTracks.find((t) => t.id === subId) ?? subTracks[0], true);
+  }, [pickSub, say, subId, subTracks, subsOn]);
+
+  const nudgeSubDelay = useCallback((bySec: number) => {
+    const next = Math.max(-10, Math.min(10, Math.round((subDelayRef.current + bySec) * 100) / 100));
+    subDelayRef.current = next;
+    setSubDelay(next);
+    if (mpvReady.current) void setProperty("sub-delay", next).catch(() => {});
+    say(`Subtitle delay: ${next > 0 ? "+" : ""}${next.toFixed(2)}s`);
+  }, [say]);
+
+  const resetSubDelay = useCallback(() => {
+    subDelayRef.current = 0;
+    setSubDelay(0);
+    if (mpvReady.current) void setProperty("sub-delay", 0).catch(() => {});
+    say("Subtitle delay reset");
+  }, [say]);
+
+  const takeScreenshot = useCallback(() => {
+    if (!mpvReady.current) return;
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    void command("screenshot", ["video"])
+      .then(() => say(`Screenshot saved (${stamp})`))
+      .catch(() => say("Could not take a screenshot"));
+  }, [say]);
+
+  const pickQuality = useCallback((id: number | "auto", label = "auto") => {
+    setVideoId(id);
+    void api.setSetting("quality_pref", id === "auto" ? "auto" : label).catch(() => {});
+    if (!mpvReady.current) return;
+    void setProperty("vid", String(id)).catch(() => {});
+  }, []);
+
+  // Open stream through core.
   useEffect(() => {
     let live = true;
     setError(null);
     setStream(null);
+    setDuration(0);
+    durationRef.current = 0;
+    setTime(0);
+    timeRef.current = 0;
+    setBuffered(0);
+    setMpvTracks([]);
+    autoAudioDone.current = false;
+    autoSubDone.current = false;
+    autoQualityDone.current = false;
+    externalSubsLoaded.current = false;
+    subDelayRef.current = 0;
+    setSubDelay(0);
     activeInput.current = input;
     (async () => {
       const tried = new Set<string>();
@@ -536,299 +532,285 @@ export function Player({ anime, episode, input: given }: Props) {
     };
   }, [anime, episode, input, attempt]);
 
-  // While an episode plays, the next one's sources are looked up in the background, so it starts without the wait.
+  // Initialize libmpv, observe properties, and load the stream URL.
+  useEffect(() => {
+    if (!stream) return;
+    let live = true;
+    let unlisten: (() => void) | null = null;
+    mpvReady.current = false;
+    (async () => {
+      try {
+        await queued(() => init({
+          initialOptions: {
+            vo: "gpu-next",
+            hwdec: "auto-safe",
+            "keep-open": "yes",
+            "force-window": "yes",
+            "sub-auto": "no",
+            "volume-max": 150,
+            volume: Math.round(Math.max(0, Math.min(1, prefs.volume)) * 100),
+            "sub-scale": SUB_SCALE[prefs.subSize],
+            "sub-border-style": prefs.subStyle === "box" ? "opaque-box" : "outline-and-shadow",
+            cache: "yes",
+            "cache-secs": 60,
+            "demuxer-max-bytes": "150MiB",
+          },
+          observedProperties: OBSERVED_PROPERTIES,
+        }));
+        // Left while starting: the cleanup has already queued the shutdown.
+        if (!live) return;
+        mpvReady.current = true;
+        applyFit(prefs.fit);
+
+        unlisten = await observeProperties(OBSERVED_PROPERTIES, ({ name, data }) => {
+          if (!live) return;
+          switch (name) {
+            case "pause": {
+              const isPlaying = !data;
+              playingRef.current = isPlaying;
+              setPlaying(isPlaying);
+              if (isPlaying) wake();
+              else {
+                setShowControls(true);
+                save();
+              }
+              break;
+            }
+            case "time-pos": {
+              if (typeof data !== "number" || !isFinite(data)) break;
+              if (scrubbing.current) break;
+              if (seekingTo.current !== null) {
+                if (Math.abs(data - seekingTo.current) < 2) seekingTo.current = null;
+                else break;
+              }
+              timeRef.current = data;
+              setTime(data);
+              break;
+            }
+            case "duration": {
+              if (typeof data !== "number" || !isFinite(data) || data <= 0) break;
+              if (!durationRef.current) {
+                timing.current.loaded = performance.now();
+                if (activeInput.current && !isCinema(anime)) saveMirror(anime.id, episode, activeInput.current);
+              }
+              durationRef.current = data;
+              setDuration(data);
+              break;
+            }
+            case "demuxer-cache-time": {
+              if (typeof data === "number" && isFinite(data)) setBuffered(data);
+              break;
+            }
+            case "mute": {
+              setMuted(Boolean(data));
+              break;
+            }
+            case "speed": {
+              if (typeof data === "number" && isFinite(data)) setSpeed(data);
+              break;
+            }
+            case "sub-visibility": {
+              setSubsOn(Boolean(data));
+              break;
+            }
+            case "aid": {
+              if (typeof data === "number") setAudioId(data);
+              break;
+            }
+            case "sid": {
+              if (typeof data === "number") setSubId(data);
+              break;
+            }
+            case "vid": {
+              if (typeof data === "number") setVideoId(data);
+              else if (data === "auto") setVideoId("auto");
+              break;
+            }
+            case "video-params/w": {
+              if (typeof data === "number") setVideoSize((p) => ({ ...p, w: data }));
+              break;
+            }
+            case "video-params/h": {
+              if (typeof data === "number") setVideoSize((p) => ({ ...p, h: data }));
+              break;
+            }
+            case "eof-reached": {
+              if (data === true) finish();
+              break;
+            }
+            case "track-list": {
+              if (!Array.isArray(data)) break;
+              const list = (data as MpvTrack[]).filter((t) => t && typeof t.id === "number");
+              setMpvTracks(list);
+              const selAudio = list.find((t) => t.type === "audio" && t.selected);
+              if (selAudio) setAudioId(selAudio.id);
+              const selSub = list.find((t) => t.type === "sub" && t.selected);
+              if (selSub) setSubId(selSub.id);
+              break;
+            }
+          }
+        });
+
+        const resumeOpt = stream.resume_s > 0 ? `start=${stream.resume_s.toFixed(1)}` : "";
+        await command("loadfile", resumeOpt ? [stream.url, "replace", -1, resumeOpt] : [stream.url, "replace"]);
+        await setProperty("pause", false);
+      } catch (e) {
+        if (live) {
+          setError({ kind: "Invalid", message: e instanceof Error ? e.message : "Could not start the video player" });
+        }
+      }
+    })();
+    return () => {
+      live = false;
+      mpvReady.current = false;
+      if (unlisten) unlisten();
+      stopMpv();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stream]);
+
+  // Apply subtitle style/size changes live.
+  useEffect(() => {
+    if (!mpvReady.current) return;
+    void setProperty("sub-scale", SUB_SCALE[prefs.subSize]).catch(() => {});
+    void setProperty("sub-border-style", prefs.subStyle === "box" ? "opaque-box" : "outline-and-shadow").catch(() => {});
+  }, [prefs.subSize, prefs.subStyle]);
+
+  // Load external subtitles via libmpv `sub-add`:
+  // - Always load HLS/saved local VTT tracks from the stream itself.
+  // - Only fall back to OpenSubtitles v3 when libmpv found 0 built-in subtitle tracks.
+  useEffect(() => {
+    if (!stream || !duration || externalSubsLoaded.current) return;
+    let live = true;
+    const timer = window.setTimeout(async () => {
+      if (!live || externalSubsLoaded.current || !mpvReady.current) return;
+      externalSubsLoaded.current = true;
+      const includeFallback = isCinema(anime) && subTracks.length === 0;
+      const extras = await api.subtitleUrls(stream.stream_id, includeFallback).catch(() => []);
+      if (!live || !mpvReady.current || extras.length === 0) return;
+      for (let i = 0; i < extras.length; i++) {
+        const s = extras[i];
+        try {
+          if (s.referer) {
+            await setProperty("http-header-fields", `Referer: ${s.referer}`).catch(() => {});
+          }
+          await command("sub-add", [s.url, i === 0 && subTracks.length === 0 ? "select" : "auto", s.label, s.language]);
+        } catch { /* skip unreadable subtitle URL */ }
+      }
+      if (extras.some((s) => s.referer)) {
+        await setProperty("http-header-fields", "").catch(() => {});
+      }
+    }, 800);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [anime, duration, stream, subTracks.length]);
+
+  // Auto-select remembered audio track (or show's country language).
+  useEffect(() => {
+    if (autoAudioDone.current || audioTracks.length < 2) return;
+    autoAudioDone.current = true;
+    void api.getSetting(audioPrefKey).catch(() => null).then((pref) => {
+      let chosen: MpvTrack | undefined;
+      if (pref?.startsWith("lang:")) {
+        const want = pref.slice(5);
+        chosen = audioTracks.find((t) => (t.lang ?? "").toLowerCase().startsWith(want.slice(0, 2)));
+      } else if (pref?.startsWith("label:")) {
+        const want = pref.slice(6);
+        chosen = audioTracks.find((t) => langLabel(t.lang, t.title, t.id).toLowerCase() === want || (t.title ?? "").toLowerCase() === want);
+      } else if (pref?.startsWith("idx:")) {
+        const want = Number(pref.slice(4));
+        chosen = audioTracks.find((t) => t.id === want);
+      }
+      if (!chosen && originLangRef.current) {
+        const o = originLangRef.current;
+        chosen = audioTracks.find((t) => (t.lang ?? "").toLowerCase().startsWith(o.code) || (t.title ?? "").toLowerCase().includes(o.name));
+      }
+      if (chosen && chosen.id !== audioId) pickAudio(chosen, false);
+    });
+  }, [audioId, audioPrefKey, audioTracks, pickAudio]);
+
+  // Auto-select remembered subtitle track (or global subtitle_language).
+  useEffect(() => {
+    if (autoSubDone.current || subTracks.length === 0) return;
+    autoSubDone.current = true;
+    void Promise.all([
+      api.getSetting(subPrefKey).catch(() => null),
+      api.getSetting("subtitle_language").catch(() => null),
+    ]).then(([saved, wantedSetting]) => {
+      if (saved === "off") return pickSub(null, false);
+      let pick: MpvTrack | undefined;
+      if (saved?.startsWith("label:")) {
+        const want = saved.slice(6);
+        pick = subTracks.find((t) => langLabel(t.lang, t.title, t.id).toLowerCase() === want);
+      } else if (saved?.startsWith("lang:")) {
+        const want = saved.slice(5);
+        pick = subTracks.find((t) => (t.lang ?? "").toLowerCase().startsWith(want.slice(0, 2)));
+      }
+      if (!pick) {
+        const wanted = wantedSetting?.toLowerCase() || "en";
+        pick = subTracks.find((t) => (t.lang ?? "").toLowerCase().startsWith(wanted.slice(0, 2))) ?? subTracks[0];
+      }
+      if (pick) pickSub(pick, false);
+    });
+  }, [pickSub, subPrefKey, subTracks]);
+
+  // Auto-select remembered video quality.
+  useEffect(() => {
+    if (autoQualityDone.current || videoTracks.length < 2) return;
+    autoQualityDone.current = true;
+    void api.getSetting("quality_pref").catch(() => null).then((pref) => {
+      if (!pref || pref === "auto") return;
+      const match = videoTracks.find((t) => ((t["demux-h"] ?? 0) > 0 ? `${t["demux-h"]}p` : `Track ${t.id}`) === pref);
+      if (match) {
+        setVideoId(match.id);
+        if (mpvReady.current) void setProperty("vid", String(match.id)).catch(() => {});
+      }
+    });
+  }, [videoTracks]);
+
+  // Auto skip intro/outro + near-end finish check.
+  useEffect(() => {
+    if (!duration) return;
+    if (duration > 30 && time >= duration - 0.5) finish();
+    const { intro, outro } = aniSkip;
+    if (prefs.autoSkipIntro && intro && !skipped.current.intro && time >= intro.start && time < intro.end - 1) {
+      skipped.current.intro = true;
+      seekTo(intro.end);
+      say("Skipped intro");
+    }
+    if (prefs.autoSkipOutro && outro && !skipped.current.outro && time >= outro.start && time < outro.end - 1) {
+      skipped.current.outro = true;
+      seekTo(outro.end >= duration - 2 ? duration - 1 : outro.end);
+      say("Skipped outro");
+    }
+  }, [aniSkip, duration, finish, prefs.autoSkipIntro, prefs.autoSkipOutro, say, seekTo, time]);
+
+  // Fetch mirror list in background only when an input URL was already passed (otherwise openStream fetches it).
+  useEffect(() => {
+    if (!input) return;
+    let live = true;
+    api.releases(anime, episode).then((l) => live && setMirrorList(l), () => {});
+    return () => { live = false; };
+  }, [anime, episode, input]);
+
+  // Prefetch next episode sources while playing.
   useEffect(() => {
     if (!playing || nextEp === null || isCinema(anime)) return;
     const t = window.setTimeout(() => void api.releases(anime, nextEp).catch(() => {}), 15_000);
     return () => clearTimeout(t);
   }, [playing, nextEp, anime]);
 
-  // Subtitles inside the mkv are read by the core. They are added to the video as the scan finds them.
+  // Stream readiness percent while connecting.
   useEffect(() => {
-    if (!stream) return;
-    const id = stream.stream_id;
-    const made = new Map<number, { track: TextTrack; count: number }>();
+    if (!stream || duration) return;
     let live = true;
-    let timer = 0;
-    let chose = false;
-    let fastUntil = 0;
+    const timer = setInterval(() => api.streamReady(stream.stream_id).then((r) => live && setReady(r), () => {}), 2000);
+    return () => { live = false; clearInterval(timer); };
+  }, [stream, duration]);
 
-    const pollBody = async () => {
-      const v = video.current;
-      if (!v) return void (timer = window.setTimeout(poll, 500));
-      try {
-        const found = await api.subtitleTracks(id);
-        for (const t of found) {
-          if (made.has(t.id)) continue;
-          const track = v.addTextTrack("subtitles", t.name, t.language);
-          track.mode = "hidden";
-          made.set(t.id, { track, count: 0 });
-        }
-        // With no tracks yet, a read of any track still says whether the scan has finished.
-        let done = made.size > 0 || (await api.subtitleCues(id, 0, 0)).done;
-        for (const [trackId, entry] of made) {
-          const page = await api.subtitleCues(id, trackId, entry.count);
-          for (const c of page.cues) {
-            try {
-              const cue = new VTTCue(c.start, c.end > c.start ? c.end : c.start + 2, c.text);
-              cue.id = c.top ? "top" : "";
-              entry.track.addCue(cue);
-            } catch { /* a cue the browser refuses is skipped */ }
-          }
-          entry.count += page.cues.length;
-          if (!page.done) done = false;
-        }
-        if (!live) return;
-        if (made.size > 0 && !chose) {
-          chose = true;
-          const wanted = (await api.getSetting("subtitle_language").catch(() => null))?.toLowerCase() || "en";
-          const list = [...made.values()].map((m) => m.track);
-          const names: Record<string, string> = { en: "english", ja: "japanese", es: "spanish", pt: "portuguese", fr: "french", de: "german", it: "italian", ar: "arabic" };
-          // Some files label every track "und", so the track name is checked too.
-          const pick =
-            list.find((t) => t.language.toLowerCase().startsWith(wanted)) ??
-            list.find((t) => t.label.toLowerCase().includes(names[wanted.slice(0, 2)] ?? wanted)) ??
-            list[0];
-          showSubsRef.current(true, pick);
-        }
-        tick((n) => n + 1);
-        // Right after a jump the lines for the current spot are on their way, so ask often for a while.
-        if (!done) timer = window.setTimeout(poll, Date.now() < fastUntil ? 350 : 1500);
-      } catch {
-        if (live) timer = window.setTimeout(poll, 3000);
-      }
-    };
-    // Only one read runs at a time. Two at once would each add the same lines, and the lines would show twice.
-    let busy = false;
-    const poll = async () => {
-      if (busy) return;
-      busy = true;
-      clearTimeout(timer);
-      try {
-        await pollBody();
-      } finally {
-        busy = false;
-      }
-    };
-    void poll();
-
-    // The scan reads the file front to back, so after a seek or a resume the core is asked to read
-    // from where the video is now. Its lines then arrive within moments instead of when the scan gets there.
-    let focusTimer = 0;
-    const refocus = () => {
-      clearTimeout(focusTimer);
-      focusTimer = window.setTimeout(() => {
-        const v = video.current;
-        if (!live || !v || !isFinite(v.currentTime) || v.currentTime < 1) return;
-        void api.subtitleFocus(id, v.currentTime).catch(() => {});
-        // Pick up the new lines soon rather than at the next slow poll.
-        fastUntil = Date.now() + 15000;
-        clearTimeout(timer);
-        timer = window.setTimeout(poll, 150);
-      }, 100);
-    };
-    const el = video.current;
-    el?.addEventListener("seeked", refocus);
-    el?.addEventListener("loadedmetadata", refocus);
-    return () => {
-      live = false;
-      clearTimeout(timer);
-      clearTimeout(focusTimer);
-      el?.removeEventListener("seeked", refocus);
-      el?.removeEventListener("loadedmetadata", refocus);
-    };
-  }, [stream, anime]);
-
-  // In picture-in-picture the page overlay stays behind, so the browser draws the track itself inside the small window.
-  const [inPip, setInPip] = useState(false);
-  useEffect(() => {
-    const v = video.current;
-    if (!v) return;
-    const enter = () => setInPip(true);
-    const leave = () => setInPip(false);
-    v.addEventListener("enterpictureinpicture", enter);
-    v.addEventListener("leavepictureinpicture", leave);
-    return () => {
-      v.removeEventListener("enterpictureinpicture", enter);
-      v.removeEventListener("leavepictureinpicture", leave);
-    };
-  }, [stream]);
-  useEffect(() => {
-    Array.from(video.current?.textTracks ?? []).forEach((t) => {
-      t.mode = inPip && subsOn && t === subTrack ? "showing" : "hidden";
-    });
-  }, [inPip, subsOn, subTrack]);
-
-  // Draw the lines of the chosen track.
-  useEffect(() => {
-    setLines([]);
-    if (!subsOn || !subTrack || inPip) return;
-    // Worked out from the video's own time, which stays right when the sound is converted and the stream restarts.
-    let last = "";
-    const update = () => {
-      const t = (video.current?.currentTime ?? 0) - subShift.current / 1000;
-      const active = Array.from(subTrack.cues ?? []).filter((c) => c.startTime <= t && t < c.endTime);
-      const key = active.map((c) => c.id + (c as VTTCue).text).join("\u0001");
-      if (key === last) return;
-      last = key;
-      setLines(active.map((c) => ({ text: (c as VTTCue).text, top: c.id === "top" })));
-    };
-    const timer = window.setInterval(update, 120);
-    update();
-    return () => clearInterval(timer);
-  }, [subTrack, subsOn, inPip]);
-
-  const save = useCallback(() => {
-    const v = video.current;
-    if (!v || !v.duration || !isFinite(v.duration)) return;
-    api.saveProgress(anime.id, episode, v.currentTime, v.duration).catch(() => {});
-  }, [anime.id, episode]);
-
-  // Save while playing, and once more when leaving.
-  useEffect(() => {
-    const timer = setInterval(() => !video.current?.paused && save(), SAVE_EVERY_MS);
-    return () => {
-      clearInterval(timer);
-      save();
-    };
-  }, [save]);
-
-  // Keep the stats panel fresh.
-  useEffect(() => {
-    if (!stats) return;
-    const t = setInterval(() => tick((n) => n + 1), 500);
-    return () => clearInterval(t);
-  }, [stats]);
-
-  const wake = useCallback(() => {
-    setShowControls(true);
-    clearTimeout(hideTimer.current);
-    hideTimer.current = window.setTimeout(() => !video.current?.paused && setShowControls(false), HIDE_AFTER_MS);
-  }, []);
-  useEffect(() => () => clearTimeout(hideTimer.current), []);
-
-  const toggle = useCallback(() => {
-    const v = video.current;
-    if (!v) return;
-    void (v.paused ? v.play() : v.pause());
-  }, []);
-
-  const seekBy = useCallback((s: number) => {
-    const v = video.current;
-    if (v) v.currentTime = Math.max(0, Math.min(v.duration || 0, v.currentTime + s));
-  }, []);
-
-  const fullscreen = useCallback(() => {
-    if (document.fullscreenElement) void document.exitFullscreen();
-    else void root.current?.requestFullscreen();
-  }, []);
-
-  // Set once the viewer leaves, so a source lookup that finishes late cannot open the player again.
-  const gone = useRef(false);
-  useEffect(() => {
-    gone.current = false;
-    return () => { gone.current = true; };
-  }, []);
-  const leave = useCallback(() => {
-    gone.current = true;
-    save();
-    if (document.fullscreenElement) void document.exitFullscreen();
-    nav.back();
-  }, [nav, save]);
-
-  /** Opens another episode with its best mirror. Falls back to the details screen when none is found. */
-  const playEpisode = useCallback(async (n: number) => {
-    save();
-    // An episode watched before opens on the mirror used then, with no lookup.
-    const saved = savedMirror(anime.id, n);
-    if (saved) return nav.replace({ name: "player", anime, episode: n, input: saved });
-    say(`Finding ${episodeName(anime, n).toLowerCase()}`, 15000);
-    try {
-      const list = byCodec(await api.releases(anime, n), getCodec());
-      if (gone.current) return;
-      if (list[0]) return nav.replace({ name: "player", anime, episode: n, input: list[0].magnet });
-      say(`${episodeName(anime, n)} is not available yet`, 5000);
-    } catch (e) {
-      say((e as { message?: string })?.message ?? "Could not find the next episode", 5000);
-    }
-  }, [anime, nav, save, say]);
-
-  const setVolume = useCallback((v: number) => {
-    if (video.current) video.current.volume = v;
-    setMuted(false);
-    if (video.current) video.current.muted = false;
-    setPrefs({ volume: v });
-  }, [setPrefs]);
-
-  const toggleMute = useCallback(() => {
-    const v = video.current;
-    if (!v) return;
-    v.muted = !v.muted;
-    setMuted(v.muted);
-  }, []);
-
-  // Volume boost raises the gain above 100%. The audio graph is built the first time it is needed.
-  const applyBoost = (b: number) => {
-    setBoost(b);
-    const v = video.current;
-    if (!v) return;
-    if (!gain.current) {
-      if (b === 0) return;
-      const ctx = new AudioContext();
-      audioCtx.current = ctx;
-      gain.current = ctx.createGain();
-      ctx.createMediaElementSource(v).connect(gain.current).connect(ctx.destination);
-    }
-    gain.current.gain.value = 1 + b * 2;
-  };
-
-  const tracks = () => Array.from(video.current?.textTracks ?? []);
-  const audioTracks = (): AudioTrackLike[] => {
-    const list = (video.current as unknown as { audioTracks?: ArrayLike<AudioTrackLike> } | null)?.audioTracks;
-    return list ? Array.from(list) : [];
-  };
-
-  const showSubs = (on: boolean, only?: TextTrack) => {
-    const list = tracks();
-    // The browser never draws these itself: the cues are drawn by the overlay above the controls.
-    list.forEach((t) => (t.mode = "hidden"));
-    if (on) setSubTrack(only ?? subTrack ?? list[0] ?? null);
-    setSubsOn(on);
-  };
-
-  showSubsRef.current = showSubs;
-
-  const toggleSubs = () => {
-    if (tracks().length === 0) return say("This video has no subtitles the player can show");
-    showSubs(!subsOn);
-  };
-
-  const screenshot = async () => {
-    const v = video.current;
-    if (!v || !v.videoWidth) return;
-    try {
-      const canvas = document.createElement("canvas");
-      canvas.width = v.videoWidth;
-      canvas.height = v.videoHeight;
-      canvas.getContext("2d")!.drawImage(v, 0, 0);
-      const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/png"));
-      if (!blob) throw new Error("empty");
-      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-      say("Screenshot copied");
-    } catch {
-      say("Could not take a screenshot");
-    }
-  };
-
-  const pip = async () => {
-    try {
-      if (document.pictureInPictureElement) await document.exitPictureInPicture();
-      else await video.current?.requestPictureInPicture();
-    } catch {
-      say("Picture-in-picture is not available here");
-    }
-  };
-
+  // Keyboard shortcuts.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (lockedRef.current) return;
@@ -839,11 +821,12 @@ export function Player({ anime, episode, input: given }: Props) {
         e.metaKey ||
         e.ctrlKey
       ) return;
-      const vol = (d: number) => setVolume(Math.max(0, Math.min(1, (video.current?.volume ?? 1) + d)));
+      const vol = (d: number) => applyVolume(Math.max(0, Math.min(1, prefs.volume + d)));
       const actions: Record<string, () => void> = {
         " ": toggle, k: toggle, ArrowLeft: () => seekBy(-10), ArrowRight: () => seekBy(10),
         ArrowUp: () => vol(0.05), ArrowDown: () => vol(-0.05), m: toggleMute, f: fullscreen,
-        d: () => setStats((s) => !s), s: () => void screenshot(), i: () => void pip(),
+        d: () => setStats((s) => !s), s: takeScreenshot,
+        z: () => nudgeSubDelay(-0.25), x: () => nudgeSubDelay(0.25),
         Escape: () => (menu ? setMenu(null) : document.fullscreenElement ? void document.exitFullscreen() : leave()),
       };
       const run = actions[e.key.length === 1 ? e.key.toLowerCase() : e.key];
@@ -855,156 +838,19 @@ export function Player({ anime, episode, input: given }: Props) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [toggle, seekBy, fullscreen, leave, wake, menu, setVolume, toggleMute]);
+  }, [applyVolume, fullscreen, leave, menu, nudgeSubDelay, prefs.volume, seekBy, takeScreenshot, toggle, toggleMute, wake]);
 
-  const openMenu = (m: Exclude<Menu, null>) => {
-    setSub(null);
-    setMenu((cur) => (cur === m ? null : m));
-  };
-
-  // The mirror list is fetched in the background so the menu opens with it ready.
-  useEffect(() => {
-    let live = true;
-    api.releases(anime, episode).then((l) => live && setMirrorList(l), () => {});
-    return () => { live = false; };
-  }, [anime, episode]);
-
-  // Some releases carry the right name on the wrong video. The real length of the file is checked against the
-  // film's listed running time and a warning is shown when it is far off.
-  const expectedMin = useRef<Promise<number | null>>(Promise.resolve(null));
-  useEffect(() => {
-    if (!isCinema(anime)) return;
-    expectedMin.current = api.details(anime.id).then((d) => d.episode_list.find((e) => e.number === episode)?.duration_min ?? null, () => null);
-  }, [anime, episode]);
-  const lengthChecked = useRef("");
-  const verifyLength = (v: HTMLVideoElement) => {
-    if (!isCinema(anime) || !isFinite(v.duration) || v.duration < 120) return;
-    const src = activeInput.current;
-    if (lengthChecked.current === src) return;
-    lengthChecked.current = src ?? "";
-    void expectedMin.current.then((exp) => {
-      if (!exp || !video.current || activeInput.current !== src) return;
-      const actual = v.duration / 60;
-      if (Math.abs(actual - exp) / exp <= (anime.format === "MOVIE" ? 0.15 : 0.4)) return;
-      say(`This file runs ${Math.round(actual)} min but the movie is ${exp} min. It may be the wrong video`, 9000);
-    });
-  };
-
-  const onLoaded = () => {
-    const v = video.current;
-    if (!v || !handle.current) return;
-    timing.current.loaded = performance.now();
-    verifyLength(v);
-    if (activeInput.current && !isCinema(anime)) saveMirror(anime.id, episode, activeInput.current);
-    setDuration(v.duration);
-    if (v.videoWidth > 0 || v.videoHeight > 0) {
-      const w = v.videoWidth;
-      const h = v.videoHeight;
-      const decoded =
-        w >= 3200 || h >= 2000 ? "2160p" :
-        w >= 2400 || h >= 1400 ? "1440p" :
-        w >= 1800 || h >= 1000 ? "1080p" :
-        w >= 1200 || h >= 700 ? "720p" :
-        w >= 800 || h >= 480 ? "480p" :
-        h > 0 ? `${h}p` : null;
-      if (decoded) {
-        setHlsLevels((prev) => prev.length === 1 && prev[0].label.startsWith("Level ") ? [{ ...prev[0], label: decoded }] : prev);
-      }
-    }
-    v.volume = prefs.volume;
-    v.playbackRate = speed;
-    // Subtitles are chosen whether the sound is played directly or converted.
-    void api.getSetting("subtitle_language").then((wanted) => {
-      const match = wanted ? tracks().find((t) => t.language.toLowerCase().startsWith(wanted.toLowerCase())) : undefined;
-      if (match) showSubs(true, match);
-      else if (tracks()[0]) showSubs(true);
-    }, () => {});
-    if (converted.current) return void v.play().catch(() => {});
-    if (delayRef.current !== 0) return void convert();
-    if (handle.current.resume_s > 0 && handle.current.resume_s < v.duration) {
-      v.currentTime = handle.current.resume_s;
-    }
-    void v.play().catch(() => {});
-  };
-
-  const syncBuffered = (v: HTMLVideoElement | null) => {
-    if (!v || !v.buffered.length) return setBuffered(0);
-    const now = v.currentTime;
-    let end = 0;
-    for (let i = 0; i < v.buffered.length; i++) {
-      if (v.buffered.start(i) <= now + 0.5 && v.buffered.end(i) >= end) {
-        end = v.buffered.end(i);
-      }
-    }
-    if (end === 0) end = v.buffered.end(v.buffered.length - 1);
-    setBuffered(end);
-  };
-
-  const onTime = (t: number) => {
-    setTime(t);
-    syncBuffered(video.current);
-    if (!duration) return;
-    if (duration > 30 && t >= duration - 0.5) finish();
-    const { intro, outro } = skip;
-    if (prefs.autoSkipIntro && intro && !skipped.current.intro && t >= intro.start && t < intro.end - 1) {
-      skipped.current.intro = true;
-      if (video.current) video.current.currentTime = intro.end;
-      say("Skipped intro");
-    }
-    if (prefs.autoSkipOutro && outro && !skipped.current.outro && t >= outro.start && t < outro.end - 1) {
-      skipped.current.outro = true;
-      if (video.current) video.current.currentTime = outro.end >= duration - 2 ? duration - 1 : outro.end;
-      say("Skipped outro");
-    }
-  };
-
-  /** Runs when the video ends, or a moment before in case the end event never comes. */
-  const finish = () => {
-    if (advanced.current) return;
-    advanced.current = true;
-    save();
-    void api.finishEpisode(anime.id, episode).catch(() => {});
-    if (prefs.autoNext && nextEp !== null) {
-      say(`Next: ${episodeName(anime, nextEp)}`);
-      void playEpisode(nextEp);
-    }
-  };
-
-  const seekFromPointer = (e: React.PointerEvent<HTMLDivElement>) => {
-    const v = video.current;
-    if (!v || !v.duration) return;
+  const targetFromPointer = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!duration) return null;
     const r = e.currentTarget.getBoundingClientRect();
-    const to = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * v.duration;
-    v.currentTime = to;
+    return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * duration;
   };
-
-  // While the video loads, show how much of its start is ready.
-  useEffect(() => {
-    if (!stream || duration) return;
-    let live = true;
-    const timer = setInterval(() => api.streamReady(stream.stream_id).then((r) => live && setReady(r), () => {}), 2000);
-    return () => {
-      live = false;
-      clearInterval(timer);
-    };
-  }, [stream, duration]);
-
-
-  // The start of the video is all here but the player still cannot read it (an odd file layout or a codec it
-  // lacks): convert it. The mirror is never changed unless the viewer picks another one.
-  const dataReady = (ready ?? 0) >= 1;
-  useEffect(() => {
-    if (!stream || duration || !dataReady) return;
-    const timer = setTimeout(() => void convert(), 45_000);
-    return () => clearTimeout(timer);
-  }, [stream, duration, dataReady, convert]);
 
   if (error) {
     const offline = error.kind === "Network" && /internet|connect/i.test(error.message);
     return (
-      <div className="relative flex h-full flex-col items-center justify-center bg-black px-8 text-center">
-        <button onClick={nav.back} aria-label="Back" className="absolute left-8 top-6 flex h-11 w-11 items-center justify-center transition duration-fast ease-snap hover:opacity-85 active:scale-[0.97]"><Icon name="back" size={26} /></button>
+      <div className="relative flex h-full flex-col items-center justify-center bg-bg px-8 text-center" style={{ backgroundColor: "#0e0e0e" }}>
+        <button onClick={leave} aria-label="Back" className="absolute left-8 top-6 flex h-11 w-11 items-center justify-center transition duration-fast ease-snap hover:opacity-85 active:scale-[0.97]"><Icon name="back" size={26} /></button>
         <div className="flex h-20 w-20 items-center justify-center rounded-full bg-field text-text-muted">
           <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             {offline
@@ -1016,23 +862,24 @@ export function Player({ anime, episode, input: given }: Props) {
         <p role="alert" className="mt-2 max-w-md text-body-l text-text-muted">{error.message}</p>
         <div className="mt-7 flex gap-2.5">
           <Button onClick={() => setAttempt((n) => n + 1)}>Try again</Button>
-          <Button variant="secondary" onClick={nav.back}>Go back</Button>
+          <Button variant="secondary" onClick={leave}>Go back</Button>
         </div>
       </div>
     );
   }
 
+  const openMenu = (m: Exclude<Menu, null>) => {
+    setSub(null);
+    setMenu((cur) => (cur === m ? null : m));
+  };
+
   const fade = `transition-opacity duration-controls ease-snap ${!locked && (showControls || menu || !duration) ? "opacity-100" : "pointer-events-none opacity-0"}`;
-  const v = video.current;
-  const volume = prefs.volume;
-  const inIntro = !!skip.intro && time >= skip.intro.start && time < skip.intro.end - 1;
-  const inOutro = !!skip.outro && time >= skip.outro.start && time < skip.outro.end - 1;
-  // One button, like a streaming site: skip the intro, skip the ending, or go to the next episode near the end.
-  const endingZone = duration > 30 && (time >= duration - 25 || (inOutro && !!skip.outro && skip.outro.end >= duration - 2));
-  // Cuts on the seek bar where the opening, the ending and the next-episode prompt begin.
+  const inIntro = !!aniSkip.intro && time >= aniSkip.intro.start && time < aniSkip.intro.end - 1;
+  const inOutro = !!aniSkip.outro && time >= aniSkip.outro.start && time < aniSkip.outro.end - 1;
+  const endingZone = duration > 30 && (time >= duration - 25 || (inOutro && !!aniSkip.outro && aniSkip.outro.end >= duration - 2));
   const marks: { label: string; at: number }[] = [
-    ...(skip.intro ? [{ label: "Opening starts", at: skip.intro.start }, { label: "Opening ends", at: skip.intro.end }] : []),
-    ...(skip.outro ? [{ label: "Ending starts", at: skip.outro.start }] : []),
+    ...(aniSkip.intro ? [{ label: "Opening starts", at: aniSkip.intro.start }, { label: "Opening ends", at: aniSkip.intro.end }] : []),
+    ...(aniSkip.outro ? [{ label: "Ending starts", at: aniSkip.outro.start }] : []),
     ...(nextEp !== null && duration > 30 ? [{ label: "Next episode", at: Math.max(0, duration - 25) }] : []),
   ].filter((m) => m.at > 0 && m.at < duration);
   const cuts = [...new Set(marks.map((m) => m.at))].sort((x, y) => x - y);
@@ -1040,32 +887,19 @@ export function Player({ anime, episode, input: given }: Props) {
   const parts = edges.slice(0, -1).map((start, i) => ({ start, end: edges[i + 1] }));
   const skipAction: { label: string; run: () => void } | null = !playing || !duration
     ? null
-    : inIntro && skip.intro
-      ? { label: "Skip intro", run: () => { if (video.current && skip.intro) video.current.currentTime = skip.intro.end; } }
+    : inIntro && aniSkip.intro
+      ? { label: "Skip intro", run: () => { if (aniSkip.intro) seekTo(aniSkip.intro.end); } }
       : endingZone && nextEp !== null
         ? { label: "Next episode", run: () => void playEpisode(nextEp) }
-        : inOutro && skip.outro
-          ? { label: "Skip outro", run: () => { if (video.current && skip.outro) video.current.currentTime = Math.min(skip.outro.end, duration - 1); } }
+        : inOutro && aniSkip.outro
+          ? { label: "Skip outro", run: () => { if (aniSkip.outro) seekTo(Math.min(aniSkip.outro.end, duration - 1)); } }
           : null;
-  const audio = audioTracks();
-  const subTracks = tracks();
+
   const isHls = !isCinema(anime) || !!stream?.url.includes(".m3u8");
   const directCandidates = (mirrorList ?? []).filter((c) => !c.magnet.startsWith("magnet:"));
-  const isDirectHttp = isCinema(anime) && !isHls && ((!!activeInput.current && !activeInput.current.startsWith("magnet:")) || directCandidates.length > 0);
-  const quality = (() => {
-    if (isHls) {
-      if (hlsLevel === -1) {
-        const active = hlsLevels.find((l) => l.index === activeHlsLevel)?.label;
-        return active ? `Auto (${active})` : "Auto";
-      }
-      return hlsLevels.find((l) => l.index === hlsLevel)?.label ?? "Auto";
-    }
-    const found = (mirrorList ?? []).find((c) => c.magnet === activeInput.current);
-    return found?.quality ?? "Auto";
-  })();
+  const activeRelease = (mirrorList ?? []).find((c) => c.magnet === activeInput.current);
   const subRelease = (mirrorList ?? []).find((c) => c.subtitles.includes("Sub"));
   const dubRelease = (mirrorList ?? []).find((c) => c.subtitles.includes("Dub"));
-  const activeRelease = (mirrorList ?? []).find((c) => c.magnet === activeInput.current);
   const audioMode: "Sub" | "Dub" = activeRelease?.subtitles.includes("Dub") ? "Dub" : "Sub";
   const switchAudioMode = (mode: "Sub" | "Dub") => {
     const target = mode === "Dub" ? dubRelease : subRelease;
@@ -1073,53 +907,30 @@ export function Player({ anime, episode, input: given }: Props) {
     save();
     nav.replace({ name: "player", anime, episode, input: target.magnet });
   };
-  const pickQuality = (idx: number) => {
-    hlsLevelRef.current = idx;
-    setHlsLevel(idx);
-    const hls = hlsRef.current;
-    if (!hls) return;
-    hls.autoLevelCapping = -1;
-    // Setting currentLevel flushes already-buffered segments of other qualities; loadLevel + nextLevel lock ABR.
-    hls.currentLevel = idx;
-    hls.nextLevel = idx;
-    hls.loadLevel = idx;
-  };
+  const quality = videoId === "auto"
+    ? (activeRelease?.quality ?? "Auto")
+    : (() => {
+        const t = videoTracks.find((x) => x.id === videoId);
+        return (t?.["demux-h"] ?? 0) > 0 ? `${t!["demux-h"]}p` : "Auto";
+      })();
 
   return (
     <div
       ref={root}
       onMouseMove={wake}
-      onClick={() => setMenu(null)}
-      className={`relative h-full overflow-hidden bg-black ${showControls || menu ? "" : "cursor-none"}`}
+      onClick={() => { if (menu) setMenu(null); else toggle(); }}
+      className={`relative h-full overflow-hidden bg-transparent ${showControls || menu ? "" : "cursor-none"}`}
     >
-      {stream && (
-        <video
-          ref={video}
-          src={stream.url.includes(".m3u8") ? undefined : stream.url}
-          crossOrigin="anonymous"
-          preload="auto"
-          className="absolute inset-0 h-full w-full bg-black"
-          style={{ objectFit: prefs.fit === "fill" ? "fill" : prefs.fit }}
-          onClick={(e) => { e.stopPropagation(); if (menu) setMenu(null); else toggle(); }}
-          onLoadedMetadata={(e) => { syncBuffered(e.currentTarget); onLoaded(); }}
-          onDurationChange={(e) => verifyLength(e.currentTarget)}
-          onProgress={(e) => syncBuffered(e.currentTarget)}
-          onTimeUpdate={(e) => onTime(e.currentTarget.currentTime)}
-          onPlay={() => { setPlaying(true); wake(); }}
-          onPause={() => { setPlaying(false); setShowControls(true); save(); }}
-          onEnded={finish}
-          onError={() => setError({ kind: "Invalid", message: "This video cannot be played here" })}
-        />
-      )}
-
+      {/* The window is see-through so mpv can draw behind it. Stay dark while there is nothing to draw yet. */}
+      {(!stream || !duration) && <div className="pointer-events-none absolute inset-0 bg-scrim" />}
       <div className={`pointer-events-none absolute inset-0 bg-gradient-to-b from-scrim/65 via-transparent via-30% to-scrim/85 ${fade}`} />
 
-      <div className={`absolute inset-x-8 top-6 flex items-center gap-2.5 ${fade}`}>
-        <button onClick={(e) => { e.stopPropagation(); leave(); }} aria-label="Back" className="flex h-11 w-11 items-center justify-center transition duration-fast ease-snap hover:opacity-85 active:scale-[0.97]">
+      <div className={`absolute inset-x-8 top-6 flex items-center gap-2.5 ${fade}`} onClick={(e) => e.stopPropagation()}>
+        <button onClick={leave} aria-label="Back" className="flex h-11 w-11 items-center justify-center transition duration-fast ease-snap hover:opacity-85 active:scale-[0.97]">
           <Icon name="back" size={26} />
         </button>
         <div className="flex-1" />
-        <button onClick={(e) => { e.stopPropagation(); setLocked(true); setMenu(null); }} aria-label="Lock controls" title="Lock controls" className="flex h-11 w-11 items-center justify-center transition duration-fast ease-snap hover:opacity-85 active:scale-[0.97]">
+        <button onClick={() => { setLocked(true); setMenu(null); }} aria-label="Lock controls" title="Lock controls" className="flex h-11 w-11 items-center justify-center transition duration-fast ease-snap hover:opacity-85 active:scale-[0.97]">
           <Icon name="unlock" size={24} />
         </button>
       </div>
@@ -1137,31 +948,27 @@ export function Player({ anime, episode, input: given }: Props) {
         </div>
       )}
 
-      {(!stream || !duration) && <LogoLoader label={stream ? "Loading video" : "Connecting"} step={stream ? 1 : 0} title={anime.title} subtitle={episodeName(anime, episode)} image={anime.banner_url ?? anime.cover_url} percent={ready} onCancel={leave} />}
+      {(!stream || !duration) && (
+        <LogoLoader
+          label={stream ? "Loading video" : "Connecting"}
+          step={stream ? 1 : 0}
+          title={anime.title}
+          subtitle={episodeName(anime, episode)}
+          image={anime.banner_url ?? anime.cover_url}
+          preview={anime.cover_url}
+          percent={ready}
+          onCancel={leave}
+        />
+      )}
 
-      {stats && v && (
+      {stats && (
         <div className="absolute left-8 top-24 rounded-m bg-scrim/80 px-4 py-3 text-caption tabular-nums leading-6">
-          <div>Resolution: {v.videoWidth} × {v.videoHeight}</div>
+          <div>Engine: libmpv (native hardware decode)</div>
+          <div>Resolution: {videoSize.w} × {videoSize.h}</div>
           <div>Start: source {((timing.current.stream - timing.current.begin) / 1000).toFixed(1)} s, first picture {((timing.current.loaded - timing.current.stream) / 1000).toFixed(1)} s</div>
-          <div>Dropped frames: {v.getVideoPlaybackQuality().droppedVideoFrames} of {v.getVideoPlaybackQuality().totalVideoFrames}</div>
-          <div>Sound: {converted.current ? `converted by the app (${delayMs} ms, picture starts ${converted.current.skew} ms after the sound in the file)` : "played directly"}</div>
-          <div>Buffered to: {clock(v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0)}</div>
-          <div>Speed: {speed}x · Volume: {Math.round(volume * 100)}%</div>
+          <div>Buffered to: {clock(buffered)}</div>
+          <div>Speed: {speed}x · Volume: {Math.round(prefs.volume * 100)}%</div>
           <div>Fit: {prefs.fit}</div>
-        </div>
-      )}
-
-      {lines.some((l) => !l.top) && (
-        <div
-          className="pointer-events-none absolute inset-x-0 flex flex-col items-center gap-1 px-16 transition-[bottom] duration-controls ease-snap"
-          style={{ bottom: showControls || menu ? 150 : 48 }}
-        >
-          <SubLines lines={lines.filter((l) => !l.top)} size={prefs.subSize} look={prefs.subStyle} />
-        </div>
-      )}
-      {lines.some((l) => l.top) && (
-        <div className="pointer-events-none absolute inset-x-0 top-20 flex flex-col items-center gap-1 px-16">
-          <SubLines lines={lines.filter((l) => l.top)} size={prefs.subSize} look={prefs.subStyle} />
         </div>
       )}
 
@@ -1170,10 +977,7 @@ export function Player({ anime, episode, input: given }: Props) {
       {skipAction && (
         <button
           key={skipAction.label}
-          onClick={(e) => {
-            e.stopPropagation();
-            skipAction.run();
-          }}
+          onClick={(e) => { e.stopPropagation(); skipAction.run(); }}
           className={`absolute right-12 flex h-12 items-center gap-2 rounded-m border border-text/70 bg-scrim/70 px-6 text-body-l font-semibold transition-all duration-fast ease-snap hover:bg-text hover:text-bg active:scale-[0.97] ${showControls ? "bottom-40" : "bottom-16"}`}
         >
           {skipAction.label} <Icon name="next" size={16} />
@@ -1190,10 +994,33 @@ export function Player({ anime, episode, input: given }: Props) {
             aria-valuemax={Math.round(duration)}
             aria-valuenow={Math.round(time)}
             className="flex h-9 flex-1 cursor-pointer items-center"
-            onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); seekFromPointer(e); }}
-            onPointerMove={(e) => e.buttons === 1 && seekFromPointer(e)}
+            onPointerDown={(e) => {
+              const to = targetFromPointer(e);
+              if (to === null) return;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              scrubbing.current = true;
+              pendingSeek.current = to;
+              setTime(to);
+            }}
+            onPointerMove={(e) => {
+              if (!scrubbing.current || e.buttons !== 1) return;
+              const to = targetFromPointer(e);
+              if (to === null) return;
+              pendingSeek.current = to;
+              setTime(to);
+            }}
+            onPointerUp={(e) => {
+              if (!scrubbing.current) return;
+              const to = targetFromPointer(e) ?? pendingSeek.current;
+              scrubbing.current = false;
+              pendingSeek.current = null;
+              if (to !== null) seekTo(to);
+            }}
+            onPointerCancel={() => {
+              scrubbing.current = false;
+              pendingSeek.current = null;
+            }}
           >
-            {/* The bar is cut into parts at the opening, the ending and the next-episode point. */}
             <div className="flex h-[5px] w-full gap-[3px]">
               {parts.map((part) => (
                 <div key={part.start} className="relative h-full overflow-hidden rounded-bar bg-track-player" style={{ flex: `${part.end - part.start} 0 0` }}>
@@ -1208,7 +1035,6 @@ export function Player({ anime, episode, input: given }: Props) {
         </div>
 
         <div className="relative mt-1.5 flex items-center justify-between">
-          {/* The title sits in the middle of the row, under the bar. It hides when the window is too narrow for it (under 1200 px). */}
           <div className="pointer-events-none absolute inset-x-0 mx-auto hidden w-[32%] min-w-0 text-center min-[1200px]:block">
             <div className="truncate font-display text-section font-semibold" title={anime.title}>{anime.title}</div>
             {anime.format !== "MOVIE" && (
@@ -1225,8 +1051,8 @@ export function Player({ anime, episode, input: given }: Props) {
             {prevEp !== null && <ControlButton icon="skipPrev" label="Previous episode" onClick={() => void playEpisode(prevEp)} />}
             {nextEp !== null && <ControlButton icon="next" label="Next episode" onClick={() => void playEpisode(nextEp)} />}
             <div className="ml-2 flex items-center gap-1">
-              <ControlButton icon={muted || volume === 0 ? "volumeMute" : "volume"} label={muted ? "Unmute" : "Mute"} onClick={toggleMute} />
-              <Slider label="Volume" value={muted ? 0 : volume} onChange={setVolume} className="w-24" />
+              <ControlButton icon={muted || prefs.volume === 0 ? "volumeMute" : "volume"} label={muted ? "Unmute" : "Mute"} onClick={toggleMute} />
+              <Slider label="Volume" value={muted ? 0 : prefs.volume} onChange={(v) => applyVolume(v)} className="w-24" />
             </div>
           </div>
 
@@ -1239,7 +1065,7 @@ export function Player({ anime, episode, input: given }: Props) {
                   {(details.data?.episode_list ?? []).filter((e) => e.aired).map((e) => (
                     <button key={e.number} onClick={() => void playEpisode(e.number)} className="flex w-full items-center gap-3.5 px-4 py-2 text-left hover:bg-selected">
                       <div className="relative aspect-video w-28 flex-none overflow-hidden rounded-s" style={{ background: posterGradient(anime) }}>
-                        {(e.thumb_url ?? anime.banner_url ?? anime.cover_url) && <img src={cached(e.thumb_url ?? anime.banner_url ?? anime.cover_url)!} alt="" loading="lazy" className="h-full w-full object-cover" />}
+                        {(e.thumb_url ?? anime.banner_url ?? anime.cover_url) && <BlurImg src={(e.thumb_url ?? anime.banner_url ?? anime.cover_url)!} preview={anime.cover_url} lazy className="h-full w-full object-cover" />}
                         <span className="absolute bottom-1 left-1 rounded-bar bg-scrim/75 px-1.5 text-caption font-semibold">{episodeShort(anime, e.number)}</span>
                         {e.duration_min && <span className="absolute bottom-1 right-1 rounded-bar bg-scrim/75 px-1.5 text-caption">{e.duration_min}:00</span>}
                       </div>
@@ -1258,40 +1084,22 @@ export function Player({ anime, episode, input: given }: Props) {
               {menu === "audio" && (
                 <Popover width={300}>
                   <PopoverTitle>Audio Track</PopoverTitle>
-                  {hlsAudio.length > 1 ? (
-                    englishFirst(hlsAudio).map((t) => (
+                  {audioTracks.length > 0 ? (
+                    audioTracks.map((t) => (
                       <Row
-                        key={t.index}
-                        label={t.label}
-                        checked={t.index === hlsAudioIdx}
-                        onClick={() => { if (hlsRef.current) hlsRef.current.audioTrack = t.index; setHlsAudioIdx(t.index); say(`Audio: ${t.label}`); }}
+                        key={t.id}
+                        label={langLabel(t.lang, t.title, t.id) + (t["demux-channel-count"] === 6 ? " · 5.1" : t["demux-channel-count"] === 8 ? " · 7.1" : "")}
+                        checked={t.id === audioId}
+                        onClick={() => pickAudio(t, true)}
                       />
                     ))
-                  ) : fileAudioTracks.length > 0 ? (
-                    englishFirst(fileAudioTracks).map((t) => (
-                      <Row
-                        key={t.index}
-                        label={t.label}
-                        checked={t.index === audioIdx}
-                        onClick={() => void pickAudioTrack(t.index, t.label)}
-                      />
-                    ))
-                  ) : audio.length === 0 ? (
-                    <Row label="Original audio" checked />
                   ) : (
-                    audio.map((t, i) => ({ t, i })).sort((a, b) => Number(isEnglishTrack(b.t)) - Number(isEnglishTrack(a.t))).map(({ t, i }) => (
-                      <Row
-                        key={i}
-                        label={t.label || t.language || `Track ${i + 1}`}
-                        checked={t.enabled}
-                        onClick={() => { audio.forEach((a, n) => (a.enabled = n === i)); tick((n) => n + 1); }}
-                      />
-                    ))
+                    <Row label="Original audio" checked />
                   )}
                   <div className="mt-1 border-t border-divider px-4 py-2.5">
                     <div className="flex justify-between text-text-muted">
                       <span>Volume Boost</span>
-                      <span>{boost === 0 ? "Off" : `${Math.round((1 + boost * 2) * 100)}%`}</span>
+                      <span>{boost === 0 ? "Off" : `${Math.round((1 + boost * 0.5) * 100)}%`}</span>
                     </div>
                     <Slider label="Volume boost" value={boost} onChange={applyBoost} />
                   </div>
@@ -1308,27 +1116,20 @@ export function Player({ anime, episode, input: given }: Props) {
                       <Choice<Fit>
                         label="Video Fit"
                         value={prefs.fit}
-                        onChange={(fit) => setPrefs({ fit })}
+                        onChange={applyFit}
                         items={[{ id: "contain", label: "Contain" }, { id: "cover", label: "Cover" }, { id: "fill", label: "Fill" }]}
                       />
                       <div className="my-1 border-t border-divider" />
-                      {isHls || isDirectHttp ? (
-                        <>
-                          <Row icon="browse" label="Quality" value={quality} more onClick={() => setSub("quality")} />
-                          {isHls && subRelease && dubRelease && (
-                            <Choice<"Sub" | "Dub">
-                              label="Language"
-                              value={audioMode}
-                              onChange={switchAudioMode}
-                              items={[{ id: "Sub", label: "Sub" }, { id: "Dub", label: "Dub" }]}
-                            />
-                          )}
-                        </>
-                      ) : (
-                        null
+                      <Row icon="browse" label="Quality" value={quality} more onClick={() => setSub("quality")} />
+                      {isHls && subRelease && dubRelease && (
+                        <Choice<"Sub" | "Dub">
+                          label="Language"
+                          value={audioMode}
+                          onChange={switchAudioMode}
+                          items={[{ id: "Sub", label: "Sub" }, { id: "Dub", label: "Dub" }]}
+                        />
                       )}
                       <Row icon="play" label="Speed" value={speed === 1 ? "Normal" : `${speed}x`} more onClick={() => setSub("speed")} />
-                      {!isCinema(anime) && !isHls && <Row icon="play" label="Sound sync" value={delayMs === 0 ? "Default" : `${delayMs > 0 ? "+" : ""}${delayMs} ms`} more onClick={() => setSub("sync")} />}
                       <Row icon="subtitles" label="Subtitles" value={subTracks.length === 0 ? "None" : subsOn ? "On" : "Off"} more onClick={() => setSub("subs")} />
                       <div className="my-1 border-t border-divider" />
                       <Switch label="Auto next episode" on={prefs.autoNext} onChange={(autoNext) => setPrefs({ autoNext })} />
@@ -1344,29 +1145,17 @@ export function Player({ anime, episode, input: given }: Props) {
                           key={s}
                           label={s === 1 ? "Normal" : `${s}x`}
                           checked={s === speed}
-                          onClick={() => { setSpeed(s); if (v) v.playbackRate = s; }}
+                          onClick={() => { setSpeed(s); if (mpvReady.current) void setProperty("speed", s).catch(() => {}); }}
                         />
                       ))}
-                    </>
-                  )}
-                  {sub === "sync" && (
-                    <>
-                      <PopoverTitle onBack={() => setSub(null)}>Sound sync</PopoverTitle>
-                      <p className="px-4 py-2 text-caption text-text-muted">Sound ahead of the picture? Delay it. Behind? Make it earlier. The video restarts at this point.</p>
-                      <div className="flex items-center justify-between gap-2 px-4 py-2">
-                        <Button variant="secondary" onClick={() => void nudgeSound(-100)}>Earlier</Button>
-                        <span className="tabular-nums">{delayMs > 0 ? "+" : ""}{delayMs} ms</span>
-                        <Button variant="secondary" onClick={() => void nudgeSound(100)}>Later</Button>
-                      </div>
-                      <Row label="Reset" onClick={() => void nudgeSound(-delayRef.current)} />
                     </>
                   )}
                   {sub === "subs" && (
                     <>
                       <PopoverTitle onBack={() => setSub(null)}>Subtitles</PopoverTitle>
-                      <Row label="Off" checked={!subsOn || subTracks.length === 0} onClick={() => showSubs(false)} />
-                      {subTracks.map((t, i) => (
-                        <Row key={i} label={t.label || t.language || `Track ${i + 1}`} checked={subsOn && t === subTrack} onClick={() => showSubs(true, t)} />
+                      <Row label="Off" checked={!subsOn || subTracks.length === 0} onClick={() => pickSub(null, true)} />
+                      {subTracks.map((t) => (
+                        <Row key={t.id} label={langLabel(t.lang, t.title, t.id)} checked={subsOn && t.id === subId} onClick={() => pickSub(t, true)} />
                       ))}
                       {subTracks.length === 0 && <p className="px-4 py-2 text-caption text-text-muted">This video has no subtitles the player can show</p>}
                       <div className="my-1 border-t border-divider" />
@@ -1382,28 +1171,30 @@ export function Player({ anime, episode, input: given }: Props) {
                         onChange={(subStyle) => setPrefs({ subStyle })}
                         items={[{ id: "outline", label: "Outline" }, { id: "box", label: "Box" }]}
                       />
+                      <div className="my-1 border-t border-divider" />
+                      <div className="px-4 py-2">
+                        <div className="mb-2 flex items-center justify-between text-caption text-text-muted">
+                          <span>Timing</span>
+                          <span className="tabular-nums">{subDelay > 0 ? "+" : ""}{subDelay.toFixed(2)}s</span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <Button variant="secondary" className="h-8 px-3 text-caption" onClick={() => nudgeSubDelay(-0.25)}>-0.25s</Button>
+                          <Button variant="secondary" className="h-8 px-3 text-caption" onClick={resetSubDelay}>Reset</Button>
+                          <Button variant="secondary" className="h-8 px-3 text-caption" onClick={() => nudgeSubDelay(0.25)}>+0.25s</Button>
+                        </div>
+                      </div>
                     </>
                   )}
                   {sub === "quality" && (
                     <>
                       <PopoverTitle onBack={() => setSub(null)}>Quality</PopoverTitle>
-                      {isHls ? (
+                      {videoTracks.length > 1 ? (
                         <>
-                          <Row
-                            label="Auto"
-                            value={hlsLevel === -1 ? hlsLevels.find((l) => l.index === activeHlsLevel)?.label : undefined}
-                            checked={hlsLevel === -1}
-                            onClick={() => pickQuality(-1)}
-                          />
-                          {hlsLevels.map((lv) => (
-                            <Row
-                              key={lv.index}
-                              label={lv.label}
-                              checked={hlsLevel === lv.index}
-                              onClick={() => pickQuality(lv.index)}
-                            />
-                          ))}
-                          {hlsLevels.length === 0 && <p className="px-4 py-2 text-caption text-text-muted">Only one quality is available for this stream</p>}
+                          <Row label="Auto" checked={videoId === "auto"} onClick={() => pickQuality("auto")} />
+                          {videoTracks.map((t) => {
+                            const label = (t["demux-h"] ?? 0) > 0 ? `${t["demux-h"]}p` : `Track ${t.id}`;
+                            return <Row key={t.id} label={label} checked={videoId === t.id} onClick={() => pickQuality(t.id, label)} />;
+                          })}
                         </>
                       ) : (
                         <>
@@ -1427,6 +1218,7 @@ export function Player({ anime, episode, input: given }: Props) {
                               checked={!isAuto(anime, episode) && (c.quality || c.label) === (activeRelease?.quality || activeRelease?.label)}
                               onClick={() => {
                                 autoState.manual = true;
+                                void api.setSetting("quality_pref", c.quality || c.label).catch(() => {});
                                 save();
                                 nav.replace({ name: "player", anime, episode, input: c.magnet });
                               }}
@@ -1454,9 +1246,8 @@ export function Player({ anime, episode, input: given }: Props) {
                     <>
                       <PopoverTitle>More Options</PopoverTitle>
                       <Row icon="stats" label="Video Stats" hint="D" onClick={() => { setStats((s) => !s); setMenu(null); }} />
-                      <Row icon="camera" label="Screenshot" hint="S" onClick={() => { setMenu(null); void screenshot(); }} />
+                      <Row icon="camera" label="Screenshot" hint="S" onClick={() => { setMenu(null); takeScreenshot(); }} />
                       <Row icon="keyboard" label="Keyboard Shortcuts" onClick={() => setSub("keys")} more />
-                      <Row icon="pip" label="Picture-in-Picture" hint="I" onClick={() => { setMenu(null); void pip(); }} />
                     </>
                   )}
                 </Popover>

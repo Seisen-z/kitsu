@@ -149,7 +149,7 @@ fn run<R: Read + Seek>(open: impl Fn() -> R, scan: &std::sync::Weak<Scan>, focus
     for t in file.tracks().iter().filter(|t| t.track_type() == TrackType::Subtitle) {
         let kind = match t.codec_id() {
             "S_TEXT/ASS" | "S_TEXT/SSA" => Kind::Ass,
-            "S_TEXT/UTF8" => Kind::Plain,
+            "S_TEXT/UTF8" | "S_TEXT/WEBVTT" => Kind::Plain,
             _ => continue,
         };
         let id = t.track_number().get();

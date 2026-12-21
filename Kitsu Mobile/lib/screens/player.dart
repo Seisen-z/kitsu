@@ -176,6 +176,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         setState(() {});
         _autoPick();
         _autoAudio();
+        _autoQuality();
       }),
       player.stream.completed.listen((done) {
         if (!done || leaving) return;
@@ -470,16 +471,99 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     return l.startsWith('en') || n.contains('english');
   }
 
-  /// English plays by default. When the file's first sound is another language, the English one is chosen at once.
-  void _autoAudio() {
+  String get _audioPrefKey => 'audio_pref:${widget.anime['id']}';
+
+  Future<void> _saveAudioPref(AudioTrack t) async {
+    final lang = (t.language ?? '').trim().toLowerCase();
+    final title = (t.title ?? '').trim().toLowerCase();
+    final val = lang.isNotEmpty
+        ? 'lang:$lang'
+        : title.isNotEmpty
+            ? 'label:$title'
+            : 'id:${t.id}';
+    try {
+      await ask('set_setting', {'key': _audioPrefKey, 'value': val});
+    } catch (_) {}
+  }
+
+  (String, String)? _originLang() {
+    final c = ((details?['country'] as String?) ?? '').toLowerCase();
+    if (c.isEmpty) return null;
+    if (c.contains('korea')) return ('ko', 'korean');
+    if (c.contains('japan')) return ('ja', 'japanese');
+    if (c.contains('china') || c.contains('taiwan') || c.contains('hong kong')) return ('zh', 'chinese');
+    if (c.contains('india')) return ('hi', 'hindi');
+    if (c.contains('spain') || c.contains('mexico') || c.contains('argentina')) return ('es', 'spanish');
+    if (c.contains('france')) return ('fr', 'french');
+    if (c.contains('germany')) return ('de', 'german');
+    if (c.contains('italy')) return ('it', 'italian');
+    if (c.contains('thailand')) return ('th', 'thai');
+    if (c.contains('turkey')) return ('tr', 'turkish');
+    if (c.contains('russia')) return ('ru', 'russian');
+    if (c.contains('brazil') || c.contains('portugal')) return ('pt', 'portuguese');
+    if (c.contains('united states') || c.contains('united kingdom') || c.contains('canada') || c.contains('australia')) return ('en', 'english');
+    return null;
+  }
+
+  bool _qualityChose = false;
+
+  Future<void> _autoQuality() async {
+    if (_qualityChose) return;
+    final tracks = player.state.tracks.video.where((t) => t.id != 'auto' && t.id != 'no').toList();
+    if (tracks.isEmpty) return;
+    _qualityChose = true;
+    try {
+      final pref = (await ask('get_setting', {'key': 'quality_pref'})) as String?;
+      if (pref == null || pref.isEmpty || pref == 'auto') return;
+      String label(VideoTrack t) => (t.h ?? 0) > 0 ? '${t.h}p' : (t.title ?? 'Track ${t.id}');
+      final match = tracks.where((t) => label(t) == pref).firstOrNull;
+      if (match != null && match.id != player.state.track.video.id) {
+        await player.setVideoTrack(match);
+        if (mounted) setState(() {});
+      }
+    } catch (_) {}
+  }
+
+  /// Remembered track for this title wins; then match the show's country language; otherwise keep default.
+  Future<void> _autoAudio() async {
     if (_audioChose) return;
     final tracks = player.state.tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList();
     if (tracks.isEmpty) return;
     _audioChose = true;
     if (tracks.length < 2) return;
-    final english = tracks.where(_isEnglishAudio).firstOrNull;
-    if (english != null && english.id != player.state.track.audio.id) {
-      player.setAudioTrack(english);
+    AudioTrack? chosen;
+    try {
+      final pref = await ask('get_setting', {'key': _audioPrefKey}) as String?;
+      if (pref != null && pref.isNotEmpty) {
+        if (pref.startsWith('lang:')) {
+          final want = pref.substring(5);
+          final short = want.length >= 2 ? want.substring(0, 2) : want;
+          chosen = tracks.where((t) {
+            final l = (t.language ?? '').trim().toLowerCase();
+            return l == want || (short.isNotEmpty && l.startsWith(short));
+          }).firstOrNull;
+        } else if (pref.startsWith('label:')) {
+          final want = pref.substring(6);
+          chosen = tracks.where((t) => (t.title ?? '').trim().toLowerCase() == want).firstOrNull;
+        } else if (pref.startsWith('id:')) {
+          final want = pref.substring(3);
+          chosen = tracks.where((t) => t.id == want).firstOrNull;
+        }
+      }
+    } catch (_) {}
+    if (chosen == null) {
+      final origin = _originLang();
+      if (origin != null) {
+        chosen = tracks.where((t) {
+          final l = (t.language ?? '').trim().toLowerCase();
+          final n = (t.title ?? '').trim().toLowerCase();
+          return l.startsWith(origin.$1) || n.contains(origin.$2);
+        }).firstOrNull;
+      }
+    }
+    // Only switch away from the stream's default audio if we matched a saved choice or the show's country language.
+    if (chosen != null && chosen.id != player.state.track.audio.id) {
+      await player.setAudioTrack(chosen);
       if (mounted) setState(() {});
     }
   }
@@ -506,12 +590,41 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _autoPick();
   }
 
-  /// Picks the subtitle in the viewer's language once the tracks are known.
+  String get _subPrefKey => 'sub_pref:${widget.anime['id']}';
+
+  Future<void> _saveSubPref(_Sub? s) async {
+    final val = s == null
+        ? 'off'
+        : s.label.trim().isNotEmpty
+            ? 'label:${s.label.trim().toLowerCase()}'
+            : s.language.trim().isNotEmpty
+                ? 'lang:${s.language.trim().toLowerCase()}'
+                : 'on';
+    try {
+      await ask('set_setting', {'key': _subPrefKey, 'value': val});
+    } catch (_) {}
+  }
+
+  /// Picks the remembered subtitle for this title first; otherwise uses the viewer's language setting.
   Future<void> _autoPick() async {
     if (chose || !outsideDone) return;
     final list = allSubs;
     if (list.isEmpty) return;
     chose = true;
+    final saved = (await ask('get_setting', {'key': _subPrefKey}).catchError((_) => null)) as String?;
+    if (saved == 'off') {
+      if (mounted) await _chooseSub(null);
+      return;
+    }
+    _Sub? bySaved;
+    if (saved != null && saved.startsWith('label:')) {
+      final want = saved.substring(6);
+      bySaved = list.where((s) => s.label.trim().toLowerCase() == want).firstOrNull;
+    } else if (saved != null && saved.startsWith('lang:')) {
+      final want = saved.substring(5);
+      final short = want.length >= 2 ? want.substring(0, 2) : want;
+      bySaved = list.where((s) => s.language.trim().toLowerCase().startsWith(short)).firstOrNull;
+    }
     final wanted = ((await ask('get_setting', {'key': 'subtitle_language'}).catchError((_) => null)) as String?)?.toLowerCase() ?? 'en';
     final names = _languageNames[wanted.length >= 2 ? wanted.substring(0, 2) : wanted] ?? [wanted];
     bool match(_Sub s) {
@@ -520,14 +633,15 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       return l.startsWith(wanted) || names.contains(l) || names.any((x) => n.contains(x));
     }
 
-    final pick = list.where(match).firstOrNull ?? list.first;
+    final pick = bySaved ?? list.where(match).firstOrNull ?? list.first;
     if (mounted) await _chooseSub(pick);
   }
 
-  Future<void> _chooseSub(_Sub? s) async {
+  Future<void> _chooseSub(_Sub? s, {bool remember = false}) async {
     if (s == null) {
       await player.setSubtitleTrack(SubtitleTrack.no());
       if (mounted) setState(() => subKey = 'off');
+      if (remember) await _saveSubPref(null);
       return;
     }
     if (s.track != null) {
@@ -553,6 +667,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       await player.setSubtitleTrack(t);
     }
     if (mounted) setState(() => subKey = s.key);
+    if (remember) await _saveSubPref(s);
   }
 
   String _srt(List<Json> cues) {
@@ -745,8 +860,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void _subtitleSheet() => _sheet('Subtitles', (context, set) {
         final list = allSubs;
         return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          _option('Off', subKey == 'off', () async { await _chooseSub(null); if (context.mounted) set(() {}); }),
-          for (final s in list) _option(s.label, subKey == s.key, () async { await _chooseSub(s); if (context.mounted) set(() {}); }),
+          _option('Off', subKey == 'off', () async { await _chooseSub(null, remember: true); if (context.mounted) set(() {}); }),
+          for (final s in list) _option(s.label, subKey == s.key, () async { await _chooseSub(s, remember: true); if (context.mounted) set(() {}); }),
           if (list.isEmpty) Padding(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12), child: Text(outsideDone ? 'This video has no subtitles.' : 'Looking for subtitles', style: const TextStyle(color: muted))),
           const Divider(color: divider, height: 24),
           _choice('Size', const [('small', 'Small'), ('medium', 'Medium'), ('large', 'Large')], subSize, (v) async { await _setPref('subSize', v); if (context.mounted) set(() {}); }),
@@ -773,7 +888,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
             }),
             const Divider(color: divider, height: 24),
           ],
-          for (final t in tracks) _option(_trackName(t.title, t.language, t.id), t.id == current, () async { await player.setAudioTrack(t); if (context.mounted) set(() {}); }),
+          for (final t in tracks) _option(_trackName(t.title, t.language, t.id), t.id == current, () async { await player.setAudioTrack(t); await _saveAudioPref(t); if (context.mounted) set(() {}); }),
           if (tracks.isEmpty && (subRel == null || dubRel == null)) const Padding(padding: EdgeInsets.symmetric(horizontal: 20, vertical: 12), child: Text('One sound track.', style: TextStyle(color: muted))),
         ]);
       });
@@ -790,11 +905,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           _option('Auto', current == 'auto', () async {
             await player.setVideoTrack(VideoTrack.auto());
+            try { await ask('set_setting', {'key': 'quality_pref', 'value': 'auto'}); } catch (_) {}
             if (context.mounted) set(() {});
           }),
           for (final t in tracks)
             _option(label(t), t.id == current, () async {
               await player.setVideoTrack(t);
+              try { await ask('set_setting', {'key': 'quality_pref', 'value': label(t)}); } catch (_) {}
               if (context.mounted) set(() {});
             }),
           if (tracks.isEmpty) const Padding(padding: EdgeInsets.symmetric(horizontal: 20, vertical: 12), child: Text('Only one quality is available.', style: TextStyle(color: muted))),
@@ -966,6 +1083,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   Widget _loading() => Stack(fit: StackFit.expand, children: [
         const ColoredBox(color: bg),
+        // The title's artwork, blurred until the full picture arrives, dimmed so the text stays readable.
+        Art((widget.anime['banner_url'] ?? widget.anime['cover_url']) as String?, preview: widget.anime['cover_url'] as String?),
+        const ColoredBox(color: Color(0x80000000)),
         Center(
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             const SizedBox(width: 32, height: 32, child: CircularProgressIndicator(strokeWidth: 3, color: accent)),

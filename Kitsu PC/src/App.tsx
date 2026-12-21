@@ -25,7 +25,7 @@ function Screen() {
   const { route } = useNav();
   switch (route.name) {
     case "home": return <Home />;
-    case "search": return <Search key={route.query ?? ""} initialQuery={route.query} />;
+    case "search": return <Search key={`${route.scope ?? "anime"}-${route.query ?? ""}`} initialQuery={route.query} scope={route.scope} />;
     case "movies": return <Movies />;
     case "cinema": return <Cinema key={route.kind} kind={route.kind} />;
     case "discover": return <Discover />;
@@ -47,8 +47,10 @@ function Shell() {
   useEpisodeAlerts();
   const player = route.name === "player";
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-bg text-text">
-      <Titlebar />
+    <div className={`flex h-screen flex-col overflow-hidden text-text ${player ? "bg-transparent" : "bg-bg"}`}>
+      <div className="bg-bg">
+        <Titlebar />
+      </div>
       <div className="flex min-h-0 flex-1">
         {!player && <Sidebar />}
         {/* Remount on screen change so each one fades in. */}

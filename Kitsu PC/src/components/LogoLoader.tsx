@@ -1,4 +1,4 @@
-import { cached } from "../api";
+import { BlurImg } from "./BlurImg";
 interface Props {
   /** What is happening now, such as "Connecting". */
   label: string;
@@ -6,8 +6,10 @@ interface Props {
   step: 0 | 1;
   title?: string;
   subtitle?: string;
-  /** Artwork shown blurred behind everything. */
+  /** Artwork behind everything: blurred at first, sharp once it has loaded. */
   image?: string | null;
+  /** Stands in while `image` loads, when `image` has no small copy. */
+  preview?: string | null;
   /** Not shown: kept so callers do not change. */
   percent?: number | null;
   /** Set when a different source is being tried. */
@@ -16,11 +18,11 @@ interface Props {
 }
 
 /** Shown over the player while a video connects and loads: a plain spinner, the title and a cancel button. */
-export function LogoLoader({ label, step, title, subtitle, image, note, onCancel }: Props) {
+export function LogoLoader({ label, step, title, subtitle, image, preview, note, onCancel }: Props) {
   return (
     <div className="absolute inset-0 flex flex-col items-center justify-center overflow-hidden bg-bg" role="status" aria-label={label}>
-      {image && <img src={cached(image)!} alt="" className="absolute inset-0 h-full w-full scale-110 object-cover opacity-20" />}
-      <div className="absolute inset-0 bg-gradient-to-b from-bg/40 via-bg/70 to-bg" />
+      {image && <BlurImg key={image} src={image} preview={preview} className="absolute inset-0 h-full w-full scale-110 object-cover opacity-70" />}
+      <div className="absolute inset-0 bg-gradient-to-b from-bg/20 via-bg/50 to-bg/90" />
 
       <div className="relative h-12 w-12 animate-spin rounded-full border-[3px] border-track border-t-accent" />
 

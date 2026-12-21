@@ -27,7 +27,7 @@ function Hero({ d }: { d: DownloadItem }) {
   return (
     <section className="dl-hero">
       <div className="dl-hero-bg">
-        <Cover src={d.anime.banner_url ?? d.anime.cover_url} title={d.anime.title} lazy={false} className="art h-full w-full object-cover" />
+        <Cover src={d.anime.banner_url ?? d.anime.cover_url} preview={d.anime.cover_url} title={d.anime.title} lazy={false} className="art h-full w-full object-cover" />
         <div className="dl-hero-overlay" />
       </div>
       <div className="dl-hero-content">
@@ -82,7 +82,7 @@ function Row({ d }: { d: DownloadItem }) {
   return (
     <article className="dl-row">
       <button className="dl-cover" onClick={open} aria-label={done ? `Play ${d.anime.title}` : `Open ${d.anime.title}`}>
-        <Cover src={d.anime.banner_url ?? d.anime.cover_url} title={d.anime.title} className="art h-full w-full object-cover" />
+        <Cover src={d.anime.banner_url ?? d.anime.cover_url} preview={d.anime.cover_url} title={d.anime.title} className="art h-full w-full object-cover" />
       </button>
       <div className="dl-details">
         <button className="dl-title" onClick={() => nav.go({ name: "details", id: d.anime.id })}>{d.anime.title}</button>

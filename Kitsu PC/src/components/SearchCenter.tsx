@@ -81,7 +81,7 @@ export function SearchCenter({ scope }: { scope: SearchScope }) {
         onSubmit={(e) => {
           e.preventDefault();
           if (!query) return;
-          nav.tab({ name: "search", query });
+          nav.tab({ name: "search", query, scope });
           close();
         }}
         className={open ? "search-lift fixed left-1/2 top-[16vh] z-50 w-[680px] max-w-[calc(100vw-48px)] -translate-x-1/2" : "relative z-10"}
@@ -139,7 +139,7 @@ export function SearchCenter({ scope }: { scope: SearchScope }) {
                 </div>
               ))
             )}
-            {groups.length > 0 && (scope === "anime" || scope === "animeMovies") && (
+            {groups.length > 0 && (
               <button type="submit" className="mt-1 flex h-11 w-full items-center border-t border-divider px-5 text-body font-medium text-accent-text hover:bg-selected">
                 See all results for "{query}"
               </button>

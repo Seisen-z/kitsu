@@ -36,7 +36,7 @@ pub use subtitles::{Cue, CuePage, SubTrack};
 pub use skip::{skip_times, SkipTimes, Span};
 pub use seisen::{HttpPages, Pages, SeisenProvider};
 pub use link::{parse_link, Link};
-pub use play::{AudioFallback, Playback, StreamHandle};
+pub use play::{AudioFallback, ExternalSub, Playback, StreamHandle};
 pub use server::{FileSource, HttpSource, StreamEntry, StreamServer, StreamSource};
 pub use source::{releases, Candidate, SourceProvider};
 pub use torrent::{TorrentEngine, TorrentSource};

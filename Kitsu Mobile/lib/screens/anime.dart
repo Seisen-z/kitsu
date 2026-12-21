@@ -28,7 +28,7 @@ class _AnimeScreenState extends State<AnimeScreen> {
             right: (title: d['season_label'] as String? ?? 'This season', items: d['this_season'] as List<dynamic>),
             shelves: [
               (title: 'Recently updated', items: d['recently_updated'] as List<dynamic>),
-              (title: 'More to watch', items: popular.skip(5).toList()),
+              (title: 'More to watch', items: popular),
             ],
           );
         },

@@ -27,7 +27,7 @@ function Card({ item, onOpen }: { item: ContinueItem; onOpen: () => void }) {
       className="group block w-[300px] flex-none text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
     >
       <div className="relative aspect-video overflow-hidden rounded-m border border-border-card" style={{ background: posterGradient(a) }}>
-        <Cover src={src} title={a.title} className="absolute inset-0 h-full w-full object-cover transition duration-controls ease-snap group-hover:scale-[1.04]" />
+        <Cover src={src} preview={a.cover_url} title={a.title} className="absolute inset-0 h-full w-full object-cover transition duration-controls ease-snap group-hover:scale-[1.04]" />
         <Grain />
         <div className="absolute inset-0 bg-gradient-to-t from-scrim/80 via-transparent to-transparent to-60%" />
         <div className="absolute inset-0 flex items-center justify-center opacity-0 transition duration-fast ease-snap group-hover:opacity-100">
@@ -53,10 +53,9 @@ export function LastWatched({ scope }: { scope: "anime" | "movies" | "shows" }) 
       {items.map((c) => (
         <Card key={c.anime.id} item={c} onOpen={() => {
           const saved = savedMirror(c.anime.id, c.episode);
-          if (!saved) return nav.go({ name: "details", id: c.anime.id, episode: c.episode });
           // The title's page goes underneath the player, so Back lands there and not on Home.
           nav.go({ name: "details", id: c.anime.id });
-          nav.go({ name: "player", anime: c.anime, episode: c.episode, input: saved });
+          nav.go({ name: "player", anime: c.anime, episode: c.episode, input: saved || "" });
         }} />
       ))}
     </Carousel>

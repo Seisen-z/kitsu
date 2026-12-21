@@ -26,3 +26,6 @@ KitsuUI.html
 android/key.properties
 *.jks
 .kitsu-signing/
+
+# Bundled libmpv binaries (too large for git)
+Kitsu PC/src-tauri/lib/*.dll

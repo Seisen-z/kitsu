@@ -1,8 +1,9 @@
+import { BlurImg } from "../components/BlurImg";
 import { Cover } from "../components/Cover";
 import { DownloadButton } from "../components/DownloadButton";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Fragment, useMemo, useState, type ReactNode } from "react";
-import { api, cached, toCoreError } from "../api";
+import { api, toCoreError } from "../api";
 import { EpisodeCard, EpisodeGrid } from "../components/EpisodeCard";
 import { PosterCard, PosterGrid } from "../components/PosterCard";
 import { savedMirror } from "../mirror";
@@ -148,7 +149,7 @@ export function Details({ id, episode }: { id: number; episode?: number }) {
   return (
     <div className="relative min-h-full">
       <div className="absolute inset-x-0 top-0 h-[280px]" style={s?.banner_url ? undefined : { background: heroGradient(s?.cover_color ?? null) }}>
-        {s?.banner_url && <img src={cached(s.banner_url)!} alt="" className="h-full w-full object-cover" />}
+        {s?.banner_url && <BlurImg key={s.banner_url} src={s.banner_url} preview={s.cover_url} className="h-full w-full object-cover" />}
         <Grain />
         <div className="absolute inset-0 bg-gradient-to-t from-bg to-bg/40" />
       </div>

@@ -36,9 +36,9 @@ class _CinemaScreenState extends State<CinemaScreen> {
             left: (title: 'Top rated', items: lists[1]),
             right: (title: 'New', items: lists[2]),
             shelves: [
-              (title: 'Popular', items: lists[0].skip(6).toList()),
-              (title: 'Top rated', items: lists[1].skip(5).toList()),
-              (title: 'New', items: lists[2].skip(5).toList()),
+              (title: 'Popular', items: lists[0]),
+              (title: 'Top rated', items: lists[1]),
+              (title: 'New', items: lists[2]),
             ],
           );
         },

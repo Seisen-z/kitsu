@@ -112,8 +112,10 @@ pub(crate) async fn get_text(url: &str, referer: &str) -> Result<String> {
 }
 
 /// Stable local cache key for a downloaded HLS stream (`hls://...`).
+/// Ignores the `#q=<height>` download-quality suffix so saved copies match when opened from Home/Details too.
 pub fn local_key(input: &str) -> Option<String> {
     let embed = input.trim().strip_prefix("hls://")?;
+    let embed = embed.split("#q=").next().unwrap_or(embed).trim();
     if embed.is_empty() {
         return None;
     }
@@ -417,21 +419,66 @@ pub async fn resolve_embed(embed_url: &str) -> Result<ResolvedHls> {
         .flatten()
         .filter_map(|h| h["base"].as_str().map(str::to_string))
         .collect();
-    let subtitles: Vec<HlsSubtitle> = obj["subtitles"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|s| {
-            let raw_url = s["url"].as_str().or_else(|| s["src"].as_str()).or_else(|| s["file"].as_str())?;
-            let url = resolve_url(embed_url, raw_url);
-            let label = s["label"].as_str().or_else(|| s["language"].as_str()).or_else(|| s["lang"].as_str()).unwrap_or("Sub").to_string();
-            let language = s["lang"].as_str().or_else(|| s["language"].as_str()).unwrap_or("en").to_string();
-            Some(HlsSubtitle { label, language, url, referer: embed_url.to_string() })
-        })
-        .collect();
+    let subtitles = extract_subtitles(&obj, embed_url);
     let resolved = ResolvedHls { m3u8, edges, referer: embed_url.to_string(), subtitles };
     cache_set(&CACHE, embed_url.to_string(), resolved.clone());
     Ok(resolved)
+}
+
+/// Pulls subtitle tracks from any of the common keys used by embed payloads (`subtitles`, `tracks`, `captions`, `subs`),
+/// skipping non-subtitle entries such as thumbnail sprites or chapter markers.
+fn extract_subtitles(obj: &Value, embed_url: &str) -> Vec<HlsSubtitle> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for key in ["subtitles", "tracks", "captions", "subs"] {
+        let Some(arr) = obj[key].as_array() else { continue };
+        for s in arr {
+            let kind = s["kind"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            if matches!(kind.as_str(), "thumbnails" | "thumbnail" | "chapters" | "chapter" | "preview" | "metadata") {
+                continue;
+            }
+            let Some(raw_url) = s["url"]
+                .as_str()
+                .or_else(|| s["src"].as_str())
+                .or_else(|| s["file"].as_str())
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            else {
+                continue;
+            };
+            let url_low = raw_url.split(['?', '#']).next().unwrap_or(raw_url).to_ascii_lowercase();
+            if matches!(url_low.rsplit('.').next(), Some("jpg" | "jpeg" | "png" | "webp" | "gif")) {
+                continue;
+            }
+            let url = resolve_url(embed_url, raw_url);
+            if !seen.insert(url.clone()) {
+                continue;
+            }
+            let label = s["label"]
+                .as_str()
+                .or_else(|| s["name"].as_str())
+                .or_else(|| s["title"].as_str())
+                .or_else(|| s["language"].as_str())
+                .or_else(|| s["lang"].as_str())
+                .unwrap_or("Sub")
+                .trim()
+                .to_string();
+            let language = s["lang"]
+                .as_str()
+                .or_else(|| s["language"].as_str())
+                .or_else(|| s["srclang"].as_str())
+                .unwrap_or("en")
+                .trim()
+                .to_string();
+            out.push(HlsSubtitle {
+                label: if label.is_empty() { "Sub".to_string() } else { label },
+                language: if language.is_empty() { "en".to_string() } else { language },
+                url,
+                referer: embed_url.to_string(),
+            });
+        }
+    }
+    out
 }
 
 fn extract_p_blob(html: &str) -> Option<&str> {
@@ -556,7 +603,8 @@ pub(crate) fn variant_heights(master_text: &str) -> Vec<u32> {
         .lines()
         .filter(|l| l.trim().starts_with("#EXT-X-STREAM-INF"))
         .filter_map(|l| {
-            let res = l.split(',').find_map(|p| p.trim().strip_prefix("RESOLUTION="))?;
+            let attrs = l.trim().strip_prefix("#EXT-X-STREAM-INF:").unwrap_or(l.trim());
+            let res = attrs.split(',').find_map(|p| p.trim().strip_prefix("RESOLUTION="))?;
             res.split('x').nth(1)?.trim().parse::<u32>().ok()
         })
         .collect();
@@ -572,8 +620,9 @@ pub(crate) fn pick_variant(master_text: &str, base_url: &str, want: Option<u32>)
     let mut pending: Option<(u32, u64)> = None;
     for line in master_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if line.starts_with("#EXT-X-STREAM-INF") {
-            let bw = line.split(',').find_map(|p| p.trim().strip_prefix("BANDWIDTH=")).and_then(|v| v.parse::<u64>().ok()).unwrap_or(1);
-            let h = line.split(',').find_map(|p| p.trim().strip_prefix("RESOLUTION=")).and_then(|r| r.split('x').nth(1)).and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+            let attrs = line.strip_prefix("#EXT-X-STREAM-INF:").unwrap_or(line);
+            let bw = attrs.split(',').find_map(|p| p.trim().strip_prefix("BANDWIDTH=")).and_then(|v| v.parse::<u64>().ok()).unwrap_or(1);
+            let h = attrs.split(',').find_map(|p| p.trim().strip_prefix("RESOLUTION=")).and_then(|r| r.split('x').nth(1)).and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
             pending = Some((h, bw));
         } else if !line.starts_with('#') {
             if let Some((h, bw)) = pending.take() {
@@ -597,7 +646,8 @@ pub(crate) fn pick_best_variant(master_text: &str, base_url: &str) -> Option<Str
             continue;
         }
         if t.starts_with("#EXT-X-STREAM-INF") {
-            let bw = t
+            let attrs = t.strip_prefix("#EXT-X-STREAM-INF:").unwrap_or(t);
+            let bw = attrs
                 .split(',')
                 .find_map(|p| p.trim().strip_prefix("BANDWIDTH="))
                 .and_then(|v| v.parse::<u64>().ok())
@@ -635,6 +685,32 @@ pub(crate) fn segment_durations(playlist_text: &str) -> Vec<f64> {
         } else if !line.is_empty() && !line.starts_with('#') {
             out.push(pending);
         }
+    }
+    out
+}
+
+/// Extracts subtitle playlist/file URLs from `#EXT-X-MEDIA:TYPE=SUBTITLES` lines in a master `.m3u8`.
+pub(crate) fn extract_m3u8_subtitles(master_text: &str, base_url: &str, referer: &str) -> Vec<HlsSubtitle> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for line in master_text.lines().map(str::trim) {
+        let Some(attrs) = line.strip_prefix("#EXT-X-MEDIA:") else { continue };
+        if !attrs.to_ascii_uppercase().contains("TYPE=SUBTITLES") {
+            continue;
+        }
+        let Some(raw_uri) = attr_after(attrs, "URI=\"") else { continue };
+        let url = resolve_url(base_url, raw_uri);
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let language = attr_after(attrs, "LANGUAGE=\"").unwrap_or("en").trim().to_string();
+        let label = attr_after(attrs, "NAME=\"").unwrap_or(&language).trim().to_string();
+        out.push(HlsSubtitle {
+            label: if label.is_empty() { "Sub".to_string() } else { label },
+            language: if language.is_empty() { "en".to_string() } else { language },
+            url,
+            referer: referer.to_string(),
+        });
     }
     out
 }
@@ -770,8 +846,29 @@ mod tests {
     }
 
     #[test]
+    fn extracts_subtitles_from_tracks_captions_and_filters_thumbnails() {
+        let obj: Value = serde_json::from_str(r#"{
+            "tracks": [
+                {"kind": "thumbnails", "file": "/thumbs.vtt"},
+                {"kind": "captions", "file": "/en.vtt", "label": "English", "lang": "en"},
+                {"kind": "subtitles", "src": "https://cdn.example/es.vtt", "name": "Spanish", "srclang": "es"}
+            ],
+            "subtitles": [
+                {"url": "https://cdn.example/en.vtt", "label": "English", "lang": "en"}
+            ]
+        }"#).unwrap();
+        let subs = extract_subtitles(&obj, "https://embed.example/e/1");
+        assert_eq!(subs.len(), 3);
+        assert_eq!(subs[0].url, "https://cdn.example/en.vtt");
+        assert_eq!(subs[1].url, "https://embed.example/en.vtt");
+        assert_eq!(subs[2].url, "https://cdn.example/es.vtt");
+        assert_eq!(subs[2].language, "es");
+    }
+
+    #[test]
     fn local_key_is_deterministic_for_hls_links() {
         assert_eq!(local_key("hls://https://embed.example/1"), local_key("hls://https://embed.example/1"));
+        assert_eq!(local_key("hls://https://embed.example/1"), local_key("hls://https://embed.example/1#q=720"));
         assert_ne!(local_key("hls://https://embed.example/1"), local_key("hls://https://embed.example/2"));
         assert_eq!(local_key("magnet:?xt=urn:btih:abc"), None);
     }

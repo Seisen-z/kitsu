@@ -9,7 +9,7 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::{header, Method, StatusCode};
 use axum::response::Response;
 use futures_util::TryStreamExt;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -24,8 +24,8 @@ pub struct HlsSession {
     next_token: AtomicU64,
     /// Segment token -> the token of the segment after it, so the next ones can be fetched ahead of the player.
     following: Mutex<HashMap<String, String>>,
-    /// Segments already downloaded ahead of time: token -> (bytes, content type).
-    ahead: Mutex<HashMap<String, (Bytes, String)>>,
+    /// Segments already downloaded ahead of time: token -> (bytes, content type), plus FIFO order so we evict oldest first.
+    ahead: Mutex<(HashMap<String, (Bytes, String)>, VecDeque<String>)>,
     fetching: Mutex<HashSet<String>>,
 }
 
@@ -126,7 +126,7 @@ fn prefetch(session: &Arc<HlsSession>, tok: &str) {
     for _ in 0..PREFETCH {
         let Some(next) = session.following.lock().unwrap_or_else(|e| e.into_inner()).get(&at).cloned() else { return };
         at = next.clone();
-        if session.ahead.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&next) {
+        if session.ahead.lock().unwrap_or_else(|e| e.into_inner()).0.contains_key(&next) {
             continue;
         }
         if !session.fetching.lock().unwrap_or_else(|e| e.into_inner()).insert(next.clone()) {
@@ -139,10 +139,15 @@ fn prefetch(session: &Arc<HlsSession>, tok: &str) {
                     let ctype = res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("video/mp2t").to_string();
                     if let Ok(bytes) = res.bytes().await {
                         let mut ahead = s.ahead.lock().unwrap_or_else(|e| e.into_inner());
-                        if ahead.len() >= AHEAD_MAX {
-                            ahead.clear();
+                        while ahead.0.len() >= AHEAD_MAX {
+                            if let Some(oldest) = ahead.1.pop_front() {
+                                ahead.0.remove(&oldest);
+                            } else {
+                                break;
+                            }
                         }
-                        ahead.insert(next.clone(), (bytes, ctype));
+                        ahead.0.insert(next.clone(), (bytes, ctype));
+                        ahead.1.push_back(next.clone());
                     }
                 }
             }
@@ -195,7 +200,15 @@ pub(super) async fn serve_seg(
     };
     let is_m3u8 = is_playlist_url(&url);
     if !is_m3u8 && method != Method::HEAD {
-        let ready = session.ahead.lock().unwrap_or_else(|e| e.into_inner()).remove(tok.unwrap_or(""));
+        let ready = {
+            let mut ahead = session.ahead.lock().unwrap_or_else(|e| e.into_inner());
+            let tok_key = tok.unwrap_or("");
+            let got = ahead.0.remove(tok_key);
+            if got.is_some() {
+                ahead.1.retain(|k| k != tok_key);
+            }
+            got
+        };
         if let Some((bytes, ctype)) = ready {
             prefetch(&session, tok.unwrap_or(""));
             return Response::builder()

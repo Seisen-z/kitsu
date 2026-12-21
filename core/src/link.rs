@@ -19,7 +19,7 @@ pub fn parse_link(input: &str) -> Result<Link> {
             .ok_or_else(|| invalid("This source is not valid"));
     }
     if lower.starts_with("hls://") {
-        let rest = &s[6..];
+        let rest = s[6..].split("#q=").next().unwrap_or(&s[6..]);
         let rest_lower = rest.to_ascii_lowercase();
         let host = rest_lower.strip_prefix("http://").or_else(|| rest_lower.strip_prefix("https://"));
         return match host {
@@ -67,6 +67,7 @@ mod tests {
     #[test]
     fn accepts_hls_links() {
         assert_eq!(parse_link("hls://https://embed.example/v/1").unwrap(), Link::Hls("https://embed.example/v/1".into()));
+        assert_eq!(parse_link("hls://https://embed.example/v/1#q=720").unwrap(), Link::Hls("https://embed.example/v/1".into()));
         assert_eq!(parse_link("hls://not-a-url").unwrap_err().kind, ErrorKind::Invalid);
     }
 

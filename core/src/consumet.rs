@@ -9,7 +9,9 @@ use crate::model::AnimeSummary;
 use crate::source::{Candidate, SourceProvider};
 use crate::stremio_http::encode_hls_direct;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 pub struct ConsumetProvider<S: JsonSource = HttpJson> {
     base: String,
@@ -169,9 +171,90 @@ pub fn default_cinema_addon() -> &'static str {
     option_env!("KITSU_CINEMA_ADDON").unwrap_or("")
 }
 
+/// How long found releases are reused. The player, the next-episode preload, the mirror list and
+/// downloads all ask for the same episode, and each repeat counts against the addon's rate limit.
+const REUSE_FOR: Duration = Duration::from_secs(60 * 60);
+type Recent = HashMap<(u32, u32), (Instant, Vec<Candidate>)>;
+static RECENT: LazyLock<Mutex<Recent>> = LazyLock::new(Default::default);
+
+/// Drops the saved releases holding a link that failed to open, so the next lookup asks the addon again.
+pub(crate) fn forget_link(link: &str) {
+    drop_holding(&mut RECENT.lock().unwrap_or_else(|e| e.into_inner()), link);
+}
+
+fn drop_holding(recent: &mut Recent, link: &str) {
+    recent.retain(|_, (_, list)| list.iter().all(|c| c.magnet != link));
+}
+
 /// Resolves Cinema (Movies & TV) releases from the Stremio addon in `KITSU_CINEMA_ADDON` only.
 pub async fn default_cinema_releases(anime: &AnimeSummary, episode: u32) -> Result<Vec<Candidate>> {
-    cinema_http_releases(default_cinema_addon(), anime, episode).await
+    let key = (anime.id, episode);
+    if let Some((at, list)) = RECENT.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if at.elapsed() < REUSE_FOR {
+            return Ok(list.clone());
+        }
+    }
+    let list = cinema_http_releases(default_cinema_addon(), anime, episode).await?;
+    // An empty answer is not kept, so a retry asks again.
+    if !list.is_empty() {
+        let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        recent.retain(|_, (at, _)| at.elapsed() < REUSE_FOR);
+        recent.insert(key, (Instant::now(), list.clone()));
+    }
+    Ok(list)
+}
+
+const AVAIL_TTL_S: i64 = 24 * 3600;
+const AVAIL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Non-blocking filter: immediately drops Movies/TV titles already known to have 0 streams on
+/// `KITSU_CINEMA_ADDON` (cached in SQLite for 24h), and checks uncached titles in the background
+/// so the catalog renders instantly without stalling on dozens of HTTP calls.
+pub async fn filter_available(db: &crate::db::SharedDb, now: i64, items: Vec<AnimeSummary>) -> Vec<AnimeSummary> {
+    if default_cinema_addon().trim().is_empty() || items.is_empty() {
+        return items;
+    }
+    let mut visible = Vec::with_capacity(items.len());
+    let mut to_check = Vec::new();
+    for item in items {
+        let key = format!("avail:{}", item.id);
+        let cached = db
+            .lock()
+            .ok()
+            .and_then(|d| d.cache_get(&key).ok().flatten())
+            .filter(|e| now - e.fetched_at < AVAIL_TTL_S)
+            .map(|e| e.value);
+        match cached.as_deref() {
+            Some("0") => {}
+            Some(_) => visible.push(item),
+            None => {
+                to_check.push(item.clone());
+                visible.push(item);
+            }
+        }
+    }
+    if !to_check.is_empty() {
+        let db = db.clone();
+        tokio::spawn(async move {
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+            for item in to_check {
+                let sem = sem.clone();
+                let db = db.clone();
+                tokio::spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else { return };
+                    let key = format!("avail:{}", item.id);
+                    let ep = if item.format.as_deref() == Some("MOVIE") { 1 } else { 1001 };
+                    if let Ok(Ok(list)) = tokio::time::timeout(AVAIL_TIMEOUT, default_cinema_releases(&item, ep)).await {
+                        let val = if list.is_empty() { "0" } else { "1" };
+                        if let Ok(d) = db.lock() {
+                            let _ = d.cache_put(&key, val, now);
+                        }
+                    }
+                });
+            }
+        });
+    }
+    visible
 }
 
 /// Queries configured HTTP movie/TV sources from `cinema_addon_url` (newline- or comma-separated):
@@ -230,6 +313,14 @@ pub async fn cinema_http_releases(raw_urls: &str, anime: &AnimeSummary, episode:
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_failed_link_drops_only_the_results_holding_it() {
+        let found = |link: &str| (Instant::now(), vec![Candidate { label: String::new(), quality: String::new(), size_bytes: 0, seeders: 0, magnet: link.into(), subtitles: Vec::new(), codec: String::new() }]);
+        let mut recent = Recent::from([((1, 1), found("a")), ((2, 1), found("b"))]);
+        drop_holding(&mut recent, "a");
+        assert_eq!(recent.keys().copied().collect::<Vec<_>>(), [(2, 1)]);
+    }
 
     #[test]
     fn picks_matching_movie_and_episode() {

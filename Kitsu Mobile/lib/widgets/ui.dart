@@ -33,27 +33,79 @@ class _TappableState extends State<Tappable> {
       );
 }
 
-/// Remote art that fades in, and falls back to a flat block when missing or broken.
-class Art extends StatelessWidget {
-  const Art(this.url, {super.key, this.alignment = Alignment.center, this.fallback});
+/// The small copy of a picture that its host offers, or null when there is none (AniList banners, episode stills).
+String? previewOf(String? url) {
+  if (url == null) return null;
+  final small = url
+      .replaceFirst(RegExp(r'/anime/cover/(large|medium)/'), '/anime/cover/small/')
+      .replaceFirstMapped(RegExp(r'(images\.metahub\.space/(poster|background))/(large|medium)/'), (m) => '${m[1]}/small/');
+  return small == url ? null : small;
+}
+
+/// Remote art that shows a blurred small copy until the full picture has arrived, then fades it in. Falls back to
+/// a flat block when missing or broken.
+class Art extends StatefulWidget {
+  const Art(this.url, {super.key, this.alignment = Alignment.center, this.fallback, this.preview});
 
   final String? url;
   /// Shown when `url` is missing or fails, such as the show's banner behind an episode thumbnail.
   final String? fallback;
+  /// Another picture of the same title, for the blurred stand-in when `url` has no small copy.
+  final String? preview;
   final Alignment alignment;
 
   @override
+  State<Art> createState() => _ArtState();
+}
+
+class _ArtState extends State<Art> {
+  /// The address whose full picture has finished fading in, so the stand-in under it can go.
+  String? done;
+
+  Widget missing() => widget.fallback == null
+      ? const ColoredBox(color: field)
+      : Art(widget.fallback, alignment: widget.alignment, preview: widget.preview);
+
+  @override
   Widget build(BuildContext context) {
-    if (url == null) return fallback == null ? const ColoredBox(color: field) : Art(fallback, alignment: alignment);
+    final url = widget.url;
+    if (url == null) return missing();
+    final small = previewOf(url) ?? previewOf(widget.preview) ?? previewOf(widget.fallback);
     return Image.network(
-      cachedImage(url!),
+      cachedImage(url),
       fit: BoxFit.cover,
-      alignment: alignment,
+      alignment: widget.alignment,
       filterQuality: FilterQuality.medium,
-      frameBuilder: (_, child, frame, sync) => sync
-          ? child
-          : AnimatedOpacity(opacity: frame == null ? 0 : 1, duration: snap, curve: Curves.easeOut, child: child),
-      errorBuilder: (_, _, _) => fallback == null ? const ColoredBox(color: field) : Art(fallback, alignment: alignment),
+      frameBuilder: (_, child, frame, sync) {
+        if (sync) return child;
+        return Stack(
+          fit: StackFit.passthrough,
+          children: [
+            // Decoded very small and stretched, which is what blurs it.
+            if (small != null && done != url)
+              Positioned.fill(
+                child: Image.network(
+                  cachedImage(small),
+                  fit: BoxFit.cover,
+                  alignment: widget.alignment,
+                  cacheWidth: 32,
+                  filterQuality: FilterQuality.medium,
+                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                ),
+              ),
+            AnimatedOpacity(
+              opacity: frame == null ? 0 : 1,
+              duration: snap,
+              curve: Curves.easeOut,
+              onEnd: () {
+                if (mounted && frame != null) setState(() => done = url);
+              },
+              child: child,
+            ),
+          ],
+        );
+      },
+      errorBuilder: (_, _, _) => missing(),
     );
   }
 }

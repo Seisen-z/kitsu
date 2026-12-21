@@ -1,14 +1,22 @@
 //! Direct HTTP/HLS movie & TV source via any Stremio-compatible HTTP addon
 //! (e.g. self-hosted relays, WebStreamr, Nuvio, Jellyfin/Plex addons, or debrid HTTP addons).
 //! Only direct HTTP(S) `url` streams are accepted — torrent `infoHash` entries are ignored.
+//! Addon URLs on the same host are one main addon (the first) and its fallbacks, asked only when the
+//! one before is rate limited, fails or has nothing. Addons on different hosts are all asked and merged.
 
 use crate::cinema::{imdb_id, split_episode, HttpJson, JsonSource};
-use crate::error::Result;
+use crate::error::{ErrorKind, Result};
 use crate::model::AnimeSummary;
 use crate::source::{Candidate, SourceProvider};
 use futures_util::future::join_all;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// An addon that said "too many requests" is asked last for this long.
+const COOL_DOWN: Duration = Duration::from_secs(120);
+static LIMITED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 
 pub struct StremioHttpProvider<S: JsonSource = HttpJson> {
     bases: Vec<String>,
@@ -94,8 +102,7 @@ impl<S: JsonSource> SourceProvider for StremioHttpProvider<S> {
             let (season, number) = split_episode(episode);
             format!("stream/series/{imdb}:{season}:{number}.json")
         };
-        let urls: Vec<String> = self.bases.iter().map(|base| format!("{base}/{path}")).collect();
-        let replies = join_all(urls.iter().map(|u| get_with_retry(&self.source, u))).await;
+        let replies = join_all(mirror_groups(&self.bases).into_iter().map(|group| first_answer(&self.source, usable_first(group), &path))).await;
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let mut last_err = None;
@@ -127,13 +134,67 @@ impl<S: JsonSource> SourceProvider for StremioHttpProvider<S> {
     }
 }
 
+/// Addon URLs grouped by host.
+fn mirror_groups(bases: &[String]) -> Vec<Vec<&str>> {
+    let host = |b: &str| b.split('/').nth(2).unwrap_or("").to_ascii_lowercase();
+    let mut groups: Vec<Vec<&str>> = Vec::new();
+    for base in bases {
+        match groups.iter_mut().find(|g| host(g[0]) == host(base)) {
+            Some(g) => g.push(base),
+            None => groups.push(vec![base]),
+        }
+    }
+    groups
+}
+
+/// The order to ask in: as configured, with rate limited ones moved to the back.
+fn usable_first(mut group: Vec<&str>) -> Vec<&str> {
+    let limited = LIMITED.lock().unwrap_or_else(|e| e.into_inner());
+    group.sort_by_key(|b| limited.iter().any(|(l, at)| l == b && at.elapsed() < COOL_DOWN));
+    group
+}
+
+fn mark_limited(base: &str) {
+    let mut limited = LIMITED.lock().unwrap_or_else(|e| e.into_inner());
+    limited.retain(|(l, at)| l != base && at.elapsed() < COOL_DOWN);
+    limited.push((base.to_string(), Instant::now()));
+}
+
+fn has_streams(body: &Value) -> bool {
+    body["streams"].as_array().is_some_and(|s| s.iter().any(|x| x["url"].is_string()))
+}
+
+/// The first addon that answers with streams wins; the next is only asked when it does not.
+/// With none, an empty answer beats an error.
+async fn first_answer<S: JsonSource>(source: &S, group: Vec<&str>, path: &str) -> Result<Value> {
+    let mut empty = None;
+    let mut failed = None;
+    for base in group {
+        match get_with_retry(source, &format!("{base}/{path}")).await {
+            Ok(body) if has_streams(&body) => return Ok(body),
+            Ok(body) => empty = Some(body),
+            Err(e) => {
+                if e.kind == ErrorKind::RateLimited {
+                    mark_limited(base);
+                }
+                failed = Some(e);
+            }
+        }
+    }
+    match (empty, failed) {
+        (Some(body), _) => Ok(body),
+        (None, Some(e)) => Err(e),
+        (None, None) => Ok(Value::Null),
+    }
+}
+
 /// The addon host sometimes drops a connection. A network failure is tried again twice before it is reported.
 async fn get_with_retry<S: JsonSource>(source: &S, url: &str) -> Result<Value> {
     let mut last = None;
     for attempt in 0..3u64 {
         match source.get(url).await {
             Ok(v) => return Ok(v),
-            Err(e) if e.kind == crate::error::ErrorKind::Network => {
+            Err(e) if e.kind == ErrorKind::Network => {
                 last = Some(e);
                 tokio::time::sleep(std::time::Duration::from_millis(700 * (attempt + 1))).await;
             }
@@ -264,6 +325,42 @@ mod tests {
         async fn get(&self, _: &str) -> Result<Value> {
             Ok(self.0.clone())
         }
+    }
+
+    /// An address with "limited" in it is rate limited; the rest have one stream.
+    struct Mirrors(Mutex<Vec<String>>);
+    impl JsonSource for Mirrors {
+        async fn get(&self, url: &str) -> Result<Value> {
+            self.0.lock().unwrap().push(url.to_string());
+            if url.contains("/limited/") {
+                return Err(crate::error::CoreError::new(ErrorKind::RateLimited, "busy"));
+            }
+            Ok(json!({ "streams": [{ "url": "https://cdn.example/a.mp4" }] }))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_addon_falls_back_to_the_next() {
+        let source = Mirrors(Default::default());
+        let group = vec!["https://a.example/limited", "https://a.example/ok"];
+        let body = first_answer(&source, group.clone(), "s.json").await.unwrap();
+        assert!(has_streams(&body));
+        assert_eq!(*source.0.lock().unwrap(), ["https://a.example/limited/s.json", "https://a.example/ok/s.json"]);
+        // It goes last while it cools down.
+        assert_eq!(usable_first(group)[0], "https://a.example/ok");
+    }
+
+    #[tokio::test]
+    async fn a_working_main_addon_is_the_only_one_asked() {
+        let source = Mirrors(Default::default());
+        first_answer(&source, vec!["https://c.example/ok", "https://c.example/other"], "s.json").await.unwrap();
+        assert_eq!(*source.0.lock().unwrap(), ["https://c.example/ok/s.json"]);
+    }
+
+    #[test]
+    fn mirrors_are_grouped_by_host() {
+        let bases = parse_addon_urls("https://a.example/one, https://b.example, https://a.example/two");
+        assert_eq!(mirror_groups(&bases), [vec!["https://a.example/one", "https://a.example/two"], vec!["https://b.example"]]);
     }
 
     #[test]

@@ -49,6 +49,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_libmpv::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -118,6 +119,7 @@ pub fn run() {
             commands::skip_times,
             commands::file_skip_times,
             commands::subtitle_tracks,
+            commands::subtitle_urls,
             commands::subtitle_focus,
             commands::subtitle_cues,
             commands::image_base,
@@ -127,9 +129,6 @@ pub fn run() {
             commands::download_folder,
             commands::set_download_folder,
             commands::download_remove,
-            commands::audio_fallback,
-            commands::audio_start,
-            commands::audio_tracks,
             commands::continue_list,
             commands::start_watching,
             commands::watchlist,

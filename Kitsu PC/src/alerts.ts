@@ -1,5 +1,5 @@
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
-import { useEffect } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { api } from "./api";
 import { startDownload } from "./downloads";
 import type { AiringItem } from "./types";
@@ -7,9 +7,30 @@ import type { AiringItem } from "./types";
 export interface InAppAlert { id: number; title: string; body: string; animeId?: number; episode?: number }
 const ALERT_EVENT = "kitsu-alert";
 let alertId = 0;
+let unreadCount = 0;
+const countListeners = new Set<() => void>();
+const emitCount = () => countListeners.forEach((l) => l());
+
+export function clearAlertCount() {
+  if (unreadCount === 0) return;
+  unreadCount = 0;
+  emitCount();
+}
+
+export function useAlertCount(): number {
+  return useSyncExternalStore(
+    (l) => {
+      countListeners.add(l);
+      return () => void countListeners.delete(l);
+    },
+    () => unreadCount,
+  );
+}
 
 /** Tells the person in both places: a Windows notification, and a card inside the app. */
 export function announce(title: string, body: string, animeId?: number, episode?: number) {
+  unreadCount += 1;
+  emitCount();
   sendNotification({ title, body });
   window.dispatchEvent(new CustomEvent<InAppAlert>(ALERT_EVENT, { detail: { id: ++alertId, title, body, animeId, episode } }));
 }

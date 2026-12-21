@@ -106,6 +106,11 @@ pub async fn subtitle_tracks(state: State<'_, AppState>, stream_id: String) -> R
 }
 
 #[tauri::command]
+pub async fn subtitle_urls(state: State<'_, AppState>, stream_id: String, include_fallback: bool) -> Res<Vec<kitsu_core::ExternalSub>> {
+    Ok(state.playback.subtitle_urls(&stream_id, include_fallback).await)
+}
+
+#[tauri::command]
 pub async fn subtitle_cues(state: State<'_, AppState>, stream_id: String, track: u64, from: usize) -> Res<kitsu_core::CuePage> {
     Ok(state.playback.subtitle_cues(&stream_id, track, from).await)
 }
@@ -145,21 +150,6 @@ pub async fn download_qualities(state: State<'_, AppState>, input: String) -> Re
 #[tauri::command]
 pub fn image_base(state: State<'_, AppState>) -> String {
     state.playback.image_base()
-}
-
-#[tauri::command]
-pub async fn audio_fallback(state: State<'_, AppState>, stream_id: String) -> Res<kitsu_core::AudioFallback> {
-    state.playback.audio_fallback(&stream_id).await
-}
-
-#[tauri::command]
-pub async fn audio_start(state: State<'_, AppState>, stream_id: String, at: f64) -> Res<f64> {
-    Ok(state.playback.audio_start(&stream_id, at).await)
-}
-
-#[tauri::command]
-pub async fn audio_tracks(state: State<'_, AppState>, stream_id: String) -> Res<Vec<kitsu_core::server::transcode::AudioTrack>> {
-    Ok(state.playback.audio_tracks(&stream_id).await)
 }
 
 #[tauri::command]

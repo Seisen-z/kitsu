@@ -17,11 +17,12 @@ const _glideCurve = Curves.easeInOutCubic;
 
 /// Floating capsule bar. One darker capsule slides under the selected tab, whose icon and label turn red.
 class FloatingNav extends StatelessWidget {
-  const FloatingNav({super.key, required this.items, required this.index, required this.onSelect});
+  const FloatingNav({super.key, required this.items, required this.index, required this.onSelect, this.badges = const {}});
 
   final List<NavItem> items;
   final int index;
   final ValueChanged<int> onSelect;
+  final Map<int, int> badges;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -51,7 +52,7 @@ class FloatingNav extends StatelessWidget {
                   Row(
                     children: [
                       for (var i = 0; i < items.length; i++)
-                        Expanded(child: _Tab(item: items[i], selected: i == index, onTap: () => onSelect(i))),
+                        Expanded(child: _Tab(item: items[i], selected: i == index, badge: badges[i] ?? 0, onTap: () => onSelect(i))),
                     ],
                   ),
                 ],
@@ -63,10 +64,11 @@ class FloatingNav extends StatelessWidget {
 }
 
 class _Tab extends StatelessWidget {
-  const _Tab({required this.item, required this.selected, required this.onTap});
+  const _Tab({required this.item, required this.selected, required this.badge, required this.onTap});
 
   final NavItem item;
   final bool selected;
+  final int badge;
   final VoidCallback onTap;
 
   @override
@@ -77,11 +79,31 @@ class _Tab extends StatelessWidget {
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          TweenAnimationBuilder<Color?>(
-            tween: ColorTween(end: color),
-            duration: _glide,
-            curve: _glideCurve,
-            builder: (_, c, _) => Icon(selected ? item.selectedIcon : item.icon, size: 24, color: c),
+          Stack(
+            clipBehavior: Clip.none,
+            children: [
+              TweenAnimationBuilder<Color?>(
+                tween: ColorTween(end: color),
+                duration: _glide,
+                curve: _glideCurve,
+                builder: (_, c, _) => Icon(selected ? item.selectedIcon : item.icon, size: 24, color: c),
+              ),
+              if (badge > 0)
+                Positioned(
+                  right: -8,
+                  top: -4,
+                  child: Container(
+                    constraints: const BoxConstraints(minWidth: 16, minHeight: 16),
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(color: accent, borderRadius: BorderRadius.circular(999)),
+                    child: Text(
+                      badge > 99 ? '99+' : '$badge',
+                      style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.w700, height: 1),
+                    ),
+                  ),
+                ),
+            ],
           ),
           const SizedBox(height: 2),
           AnimatedDefaultTextStyle(

@@ -45,6 +45,9 @@ jobs:
             . -> target
             Kitsu PC/setup/src-tauri -> target
       - run: npm ci
+      # The video player libraries are too large for git, so they are downloaded for each build.
+      - name: Get libmpv
+        run: npx tauri-plugin-libmpv-api setup-lib
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -30,7 +30,7 @@ export function EpisodeCard({ anime, image, badge, label, title, progress, curre
       className="block w-full min-w-0 text-left transition duration-fast ease-snap hover:opacity-85 active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
     >
       <div className="relative aspect-video overflow-hidden rounded-m" style={{ background: posterGradient(anime) }}>
-        <Cover src={src} fallback={fallback} title={anime.title} className="absolute inset-0 h-full w-full object-cover" />
+        <Cover src={src} fallback={fallback} preview={anime.cover_url} title={anime.title} className="absolute inset-0 h-full w-full object-cover" />
         <Grain />
         <div className="absolute inset-0 bg-gradient-to-t from-scrim/60 to-transparent to-45%" />
         {badge && (
