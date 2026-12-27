@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../theme.dart';
+import 'ui.dart';
 
 /// Synopsis clamped to a few lines, with Read more / Show less.
 class Synopsis extends StatefulWidget {
@@ -34,8 +35,7 @@ class _SynopsisState extends State<Synopsis> {
                 child: Text(text, maxLines: open ? null : 4, overflow: TextOverflow.fade, style: style),
               ),
               if (long)
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
+                Tappable(
                   onTap: () => setState(() => open = !open),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(vertical: 10),

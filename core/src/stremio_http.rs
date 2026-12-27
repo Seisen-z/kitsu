@@ -102,6 +102,7 @@ impl<S: JsonSource> SourceProvider for StremioHttpProvider<S> {
             let (season, number) = split_episode(episode);
             format!("stream/series/{imdb}:{season}:{number}.json")
         };
+        let wanted = (anime.format.as_deref() != Some("MOVIE")).then(|| split_episode(episode));
         let replies = join_all(mirror_groups(&self.bases).into_iter().map(|group| first_answer(&self.source, usable_first(group), &path))).await;
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -112,6 +113,10 @@ impl<S: JsonSource> SourceProvider for StremioHttpProvider<S> {
                 Ok(body) => {
                     any_ok = true;
                     for (i, s) in body["streams"].as_array().into_iter().flatten().enumerate() {
+                        let file = s["behaviorHints"]["filename"].as_str().unwrap_or("");
+                        if wanted.is_some_and(|(season, number)| is_other_episode(file, season, number)) {
+                            continue;
+                        }
                         if let Some(c) = parse_stream(s, out.len() + i) {
                             if seen.insert(c.magnet.clone()) {
                                 out.push(c);
@@ -230,6 +235,62 @@ fn year_in(label: &str) -> Option<u32> {
     })
 }
 
+/// True when a file name says it is another episode ("S01E04" when episode 1 was asked for). Addons sometimes list
+/// one under the wrong number. A name without an episode, or with a range that holds the right one, is fine.
+fn is_other_episode(file: &str, season: u32, number: u32) -> bool {
+    let b = file.to_ascii_lowercase().into_bytes();
+    let digits = |mut i: usize| {
+        let from = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        (std::str::from_utf8(&b[from..i]).ok().filter(|t| t.len() <= 4).and_then(|t| t.parse::<u32>().ok()), i)
+    };
+    for i in 0..b.len() {
+        if b[i] != b's' || (i > 0 && b[i - 1].is_ascii_alphanumeric()) {
+            continue;
+        }
+        let (Some(s), at) = digits(i + 1) else { continue };
+        if b.get(at) != Some(&b'e') {
+            continue;
+        }
+        let (Some(first), mut at) = digits(at + 1) else { continue };
+        let mut last = first;
+        // "S01E01-E04", "S01E01-04" and "S01E01E02" hold several episodes.
+        loop {
+            let next = match (b.get(at), b.get(at + 1)) {
+                (Some(b'-'), Some(b'e')) => at + 2,
+                (Some(b'-'), Some(d)) if d.is_ascii_digit() => at + 1,
+                (Some(b'e'), Some(d)) if d.is_ascii_digit() => at + 1,
+                _ => break,
+            };
+            let (Some(n), after) = digits(next) else { break };
+            // "S01E01-1080p" is a resolution, not a range.
+            if n < last || n - first > 60 {
+                break;
+            }
+            last = n;
+            at = after;
+        }
+        return s != season || !(first..=last).contains(&number);
+    }
+    false
+}
+
+/// The lines an addon adds about where a file comes from and the languages it has, such as "Source: KissKH" and
+/// "Audio: English, Hindi". The app picks a source by them.
+fn extra_lines(s: &Value) -> String {
+    let text = s["description"].as_str().or_else(|| s["title"].as_str()).unwrap_or("");
+    let mut out = String::new();
+    for key in ["Source:", "Audio:"] {
+        if let Some(line) = text.lines().skip(2).find_map(|l| l.find(key).map(|i| l[i..].trim())) {
+            out.push_str(" · ");
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 fn parse_stream(s: &Value, index: usize) -> Option<Candidate> {
     let url = s["url"].as_str()?.trim();
     if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -244,7 +305,7 @@ fn parse_stream(s: &Value, index: usize) -> Option<Candidate> {
         name.replace('\n', " · ")
     } else {
         format!("Stream {}", index + 1)
-    };
+    } + &extra_lines(s);
     let quality = quality_of(name, title, url);
     let referer = s["behaviorHints"]["proxyHeaders"]["request"]
         .as_object()
@@ -410,6 +471,24 @@ mod tests {
         assert_eq!(quality_of("4KHDHub 4K", "[HubDrive] Movie 2160p WEB-DL", ""), "2160p");
         assert_eq!(quality_of("Addon 4K", "", ""), "2160p");
         assert_eq!(quality_of("4KHDHub", "Movie", ""), "Auto");
+    }
+
+    #[test]
+    fn a_file_named_for_another_episode_is_noticed() {
+        assert!(is_other_episode("Squid.Game.S01E04.Stick.to.the.Team.1080p.mkv", 1, 1));
+        assert!(is_other_episode("Show.S02E01.mkv", 1, 1));
+        for ok in ["Show.S01E01.1080p.mkv", "Show.s01e01-e04.mkv", "Show S01E01E02.mkv", "Show.S01E01-1080p.mkv", "Show.2021.oCRT|^|1080p.pad", "HLShls.pad-KissKH", ""] {
+            assert!(!is_other_episode(ok, 1, 1), "{ok}");
+        }
+        assert!(!is_other_episode("Show.S01E01-E04.mkv", 1, 3));
+    }
+
+    #[test]
+    fn the_label_keeps_the_source_and_sound_languages() {
+        let c = parse_stream(&json!({"url": "https://x.example/a.mkv", "name": "P", "description": "Show (2021)\n1080p\n🛰️ Source: VegaMovies\n2 GB\n🎧 Audio: English, Hindi"}), 0).unwrap();
+        assert_eq!(c.label, "Show (2021) · 1080p · Source: VegaMovies · Audio: English, Hindi");
+        let hls = parse_stream(&json!({"url": "https://x.example/a.m3u8", "title": "Auto", "description": "Show\nHLS\nSource: KissKH"}), 0).unwrap();
+        assert_eq!(hls.label, "Auto · Source: KissKH");
     }
 
     fn rel(label: &str) -> Candidate {

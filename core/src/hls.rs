@@ -467,12 +467,12 @@ fn extract_subtitles(obj: &Value, embed_url: &str) -> Vec<HlsSubtitle> {
                 .as_str()
                 .or_else(|| s["language"].as_str())
                 .or_else(|| s["srclang"].as_str())
-                .unwrap_or("en")
+                .unwrap_or("")
                 .trim()
                 .to_string();
             out.push(HlsSubtitle {
+                language: if language.is_empty() { language_named(&label) } else { language },
                 label: if label.is_empty() { "Sub".to_string() } else { label },
-                language: if language.is_empty() { "en".to_string() } else { language },
                 url,
                 referer: embed_url.to_string(),
             });
@@ -689,6 +689,21 @@ pub(crate) fn segment_durations(playlist_text: &str) -> Vec<f64> {
     out
 }
 
+/// The language a subtitle's name says it has, for sources that give no language. English when it says nothing.
+pub(crate) fn language_named(label: &str) -> String {
+    const NAMES: [(&str, &str); 24] = [
+        ("portugu", "pt"), ("brazil", "pt"), ("spanish", "es"), ("espa\u{f1}ol", "es"), ("espanol", "es"), ("castilian", "es"),
+        ("french", "fr"), ("german", "de"), ("deutsch", "de"), ("italian", "it"), ("arabic", "ar"), ("russian", "ru"),
+        ("korean", "ko"), ("chinese", "zh"), ("hindi", "hi"), ("turkish", "tr"), ("thai", "th"), ("vietnamese", "vi"),
+        ("indonesian", "id"), ("malay", "ms"), ("polish", "pl"), ("dutch", "nl"), ("japanese", "ja"), ("fran\u{e7}ais", "fr"),
+    ];
+    let label = label.to_lowercase();
+    if label.contains("english") {
+        return "en".to_string();
+    }
+    NAMES.iter().find(|(name, _)| label.contains(name)).map_or("en", |(_, code)| code).to_string()
+}
+
 /// Extracts subtitle playlist/file URLs from `#EXT-X-MEDIA:TYPE=SUBTITLES` lines in a master `.m3u8`.
 pub(crate) fn extract_m3u8_subtitles(master_text: &str, base_url: &str, referer: &str) -> Vec<HlsSubtitle> {
     let mut out = Vec::new();
@@ -703,11 +718,11 @@ pub(crate) fn extract_m3u8_subtitles(master_text: &str, base_url: &str, referer:
         if !seen.insert(url.clone()) {
             continue;
         }
-        let language = attr_after(attrs, "LANGUAGE=\"").unwrap_or("en").trim().to_string();
+        let language = attr_after(attrs, "LANGUAGE=\"").unwrap_or("").trim().to_string();
         let label = attr_after(attrs, "NAME=\"").unwrap_or(&language).trim().to_string();
         out.push(HlsSubtitle {
+            language: if language.is_empty() { language_named(&label) } else { language },
             label: if label.is_empty() { "Sub".to_string() } else { label },
-            language: if language.is_empty() { "en".to_string() } else { language },
             url,
             referer: referer.to_string(),
         });
@@ -863,6 +878,20 @@ mod tests {
         assert_eq!(subs[1].url, "https://embed.example/en.vtt");
         assert_eq!(subs[2].url, "https://cdn.example/es.vtt");
         assert_eq!(subs[2].language, "es");
+    }
+
+    #[test]
+    fn a_subtitle_without_a_language_is_known_by_its_name() {
+        let obj: Value = serde_json::from_str(r#"{"tracks": [
+            {"kind": "captions", "file": "/pt.vtt", "label": "Portuguese"},
+            {"kind": "captions", "file": "/es.vtt", "label": "Spanish - Latin America"},
+            {"kind": "captions", "file": "/en.vtt", "label": "English (- (Crunchyroll))"},
+            {"kind": "captions", "file": "/x.vtt", "label": "CR"}
+        ]}"#).unwrap();
+        let subs = extract_subtitles(&obj, "https://embed.example/e/1");
+        assert_eq!(subs.iter().map(|s| s.language.as_str()).collect::<Vec<_>>(), ["pt", "es", "en", "en"]);
+        let list = extract_m3u8_subtitles("#EXT-X-MEDIA:TYPE=SUBTITLES,NAME=\"Portuguese\",URI=\"pt.m3u8\"", "https://a.example/m.m3u8", "");
+        assert_eq!(list[0].language, "pt");
     }
 
     #[test]

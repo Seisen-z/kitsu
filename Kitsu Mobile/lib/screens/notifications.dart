@@ -74,7 +74,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
               Padding(
                 padding: const EdgeInsets.fromLTRB(4, 8, pagePad, 0),
                 child: Row(children: [
-                  Tappable(onTap: () => Navigator.of(context).maybePop(), child: const Padding(padding: EdgeInsets.all(12), child: Icon(Icons.arrow_back_rounded))),
+                  const BackArrow(),
                   const Text('Notifications', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w700, letterSpacing: -0.3)),
                 ]),
               ),
@@ -83,16 +83,18 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                   padding: EdgeInsets.only(bottom: 32 + MediaQuery.paddingOf(context).bottom),
                   children: [
                     _section('New anime episodes', anime, () => setState(() { anime = _anime(); }), (data) => [
-                          for (final it in (data as List<dynamic>).cast<Json>())
+                          for (final (i, it) in (data as List<dynamic>).cast<Json>().indexed)
                             TitleRow(
                               item: it['anime'] as Json,
+                              autofocus: i == 0,
                               note: 'Episode ${(it['airing'] as Json)['episode']}  ·  ${_ago((it['airing'] as Json)['airs_at'] as int)}',
                             ),
                         ]),
                     _section('New TV show episodes', shows, () => setState(() { shows = _shows(); }), (data) => [
-                          for (final r in data as List<dynamic>)
+                          for (final (i, r) in (data as List<dynamic>).indexed)
                             TitleRow(
                               item: (r as dynamic).show as Json,
+                              autofocus: i == 0,
                               thumb: ((r).episode as Json?)?['thumb_url'] as String?,
                               note: (r.episode as Json?) == null
                                   ? 'Coming soon'
@@ -100,7 +102,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                             ),
                         ]),
                     _section('New movies', movies, () => setState(() { movies = _movies(); }), (data) => [
-                          for (final m in (data as List<dynamic>).cast<Json>().take(10)) TitleRow(item: m),
+                          for (final (i, m) in (data as List<dynamic>).cast<Json>().take(10).indexed) TitleRow(item: m, autofocus: i == 0),
                         ]),
                   ],
                 ),

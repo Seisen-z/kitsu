@@ -4,6 +4,7 @@ import '../core.dart';
 import '../format.dart';
 import '../playback.dart';
 import '../theme.dart';
+import '../tv.dart';
 import 'shelf.dart';
 import 'ui.dart';
 
@@ -57,12 +58,13 @@ class _LastWatchedState extends State<LastWatched> {
       children: [
         const SectionTitle('Last watched'),
         SizedBox(
-          height: 168,
+          height: isTv ? 188 : 168,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: pagePad),
+            clipBehavior: isTv ? Clip.none : Clip.hardEdge,
+            padding: EdgeInsets.symmetric(horizontal: isTv ? pagePad - 6 : pagePad, vertical: isTv ? 6 : 0),
             itemCount: items.length,
-            separatorBuilder: (_, _) => const SizedBox(width: 12),
+            separatorBuilder: (_, _) => SizedBox(width: isTv ? 6 : 12),
             itemBuilder: (context, i) => _Card(item: items[i], left: _left(items[i])),
           ),
         ),
@@ -84,9 +86,12 @@ class _Card extends StatelessWidget {
     final d = (item['duration_s'] as num).toDouble(), p = (item['position_s'] as num).toDouble();
     final episode = item['episode'] as int;
     return Tappable(
+      focusRadius: 16,
+      focusScale: 1.05,
       onTap: () => playFromList(context, a, episode),
-      child: SizedBox(
-        width: 240,
+      child: Container(
+        width: isTv ? 252 : 240,
+        padding: EdgeInsets.all(isTv ? 6 : 0),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [

@@ -33,11 +33,7 @@ impl Default for HttpTransport {
 
 impl Transport for HttpTransport {
     async fn query(&self, query: &str, variables: Value) -> Result<Value> {
-        let res = self
-            .client
-            .post(ENDPOINT)
-            .json(&json!({ "query": query, "variables": variables }))
-            .send()
+        let res = crate::net::send(self.client.post(ENDPOINT).json(&json!({ "query": query, "variables": variables })))
             .await
             .map_err(|e| CoreError::new(ErrorKind::Network, format!("Could not reach AniList: {e}")))?;
 

@@ -5,6 +5,7 @@ import '../downloads.dart';
 import '../playback.dart';
 import '../format.dart';
 import '../theme.dart';
+import '../tv.dart';
 import '../widgets/ui.dart';
 
 /// Everything saved on the phone, and what is downloading now.
@@ -50,10 +51,12 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                           const SizedBox(height: 20),
                           const Text('Nothing downloaded yet', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
                           const SizedBox(height: 8),
-                          const Text(
-                            'Tap the download icon on an episode or a movie and it will show up here, ready to watch offline.',
+                          Text(
+                            isTv
+                                ? 'Open a title and hold OK on an episode, or choose Download on a movie. It will show up here, ready to watch offline.'
+                                : 'Tap the download icon on an episode or a movie and it will show up here, ready to watch offline.',
                             textAlign: TextAlign.center,
-                            style: TextStyle(color: muted, height: 1.4),
+                            style: const TextStyle(color: muted, height: 1.4),
                           ),
                         ]),
                       ),
@@ -98,7 +101,8 @@ class _Row extends StatelessWidget {
       _ => '${(progress * 100).round()}%  ·  ${sizeLabel(bytes)} of ${sizeLabel(total)}',
     };
     final label = isMovie(a) ? null : episodeLabel(episode, cinema: isCinema(a));
-    return Tappable(
+    return Row(children: [
+      Expanded(child: Tappable(
       onTap: done ? () => playEpisode(context, a, episode) : null,
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 8),
@@ -116,16 +120,17 @@ class _Row extends StatelessWidget {
             ]),
           ),
           if (done) const Padding(padding: EdgeInsets.only(left: 6), child: Icon(Icons.play_arrow_rounded, size: 26)),
-          Tappable(
-            onTap: () async {
-              await downloads.remove(a, episode);
-              onChanged();
-            },
-            child: const Padding(padding: EdgeInsets.all(10), child: Icon(Icons.delete_outline_rounded, size: 24, color: muted)),
-          ),
         ]),
       ),
-    );
+      )),
+      Tappable(
+        onTap: () async {
+          await downloads.remove(a, episode);
+          onChanged();
+        },
+        child: const Padding(padding: EdgeInsets.all(10), child: Icon(Icons.delete_outline_rounded, size: 24, color: muted)),
+      ),
+    ]);
   }
 }
 

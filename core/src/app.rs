@@ -97,6 +97,7 @@ impl App {
                 json(())
             }
             "subtitle_tracks" => json(self.playback.subtitle_tracks(&arg::<String>(&args, "stream_id")?).await),
+            "outside_subtitles" => json(self.playback.outside_tracks(&arg::<String>(&args, "stream_id")?).await),
             "subtitle_cues" => json(self.playback.subtitle_cues(&arg::<String>(&args, "stream_id")?, arg(&args, "track")?, arg(&args, "from")?).await),
             "download_start" => {
                 self.playback.download_start(arg(&args, "anime")?, arg(&args, "episode")?, &arg::<String>(&args, "magnet")?).await?;

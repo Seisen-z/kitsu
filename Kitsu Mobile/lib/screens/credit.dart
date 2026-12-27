@@ -69,7 +69,7 @@ class _CreditScreenState extends State<CreditScreen> {
             Padding(
               padding: const EdgeInsets.fromLTRB(4, 8, pagePad, 8),
               child: Row(children: [
-                Tappable(onTap: () => Navigator.of(context).maybePop(), child: const Padding(padding: EdgeInsets.all(12), child: Icon(Icons.arrow_back_rounded))),
+                const BackArrow(),
                 Expanded(child: Text(widget.name, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700))),
               ]),
             ),
@@ -77,7 +77,7 @@ class _CreditScreenState extends State<CreditScreen> {
               child: ListView.builder(
                 padding: EdgeInsets.fromLTRB(pagePad, 4, pagePad, 32 + MediaQuery.paddingOf(context).bottom),
                 itemCount: items.length + 1,
-                itemBuilder: (_, i) => i == items.length ? _footer() : TitleRow(item: items[i]),
+                itemBuilder: (_, i) => i == items.length ? _footer() : TitleRow(item: items[i], autofocus: i == 0),
               ),
             ),
           ]),

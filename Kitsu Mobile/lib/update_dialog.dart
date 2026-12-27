@@ -1,76 +1,137 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'theme.dart';
 import 'updates.dart';
 
-/// Downloads the update and opens the installer, with progress on screen and in the notification shade.
-Future<void> runInAppUpdate(BuildContext context, UpdateInfo info) async {
-  var received = 0;
-  var total = 0;
-  String? error;
-  var dialogOpen = true;
-  StateSetter? setDialog;
+/// The update window, the same as on the PC: it downloads, installs, and Kitsu opens again by itself.
+Future<void> runInAppUpdate(BuildContext context, UpdateInfo info) =>
+    showDialog<void>(context: context, barrierDismissible: false, builder: (_) => UpdateWindow(info: info));
 
-  void refreshDialog() {
-    if (dialogOpen && setDialog != null) setDialog!(() {});
+class UpdateWindow extends StatefulWidget {
+  const UpdateWindow({super.key, required this.info, this.autoStart = true});
+
+  final UpdateInfo info;
+  final bool autoStart;
+
+  @override
+  State<UpdateWindow> createState() => _UpdateWindowState();
+}
+
+class _UpdateWindowState extends State<UpdateWindow> {
+  static const _cols = 24, _rows = 6;
+
+  /// The blocks fill in a scattered order.
+  static final _order = () {
+    final list = [for (var i = 0; i < _cols * _rows; i++) i];
+    var seed = 7;
+    for (var i = list.length - 1; i > 0; i--) {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      final j = seed % (i + 1);
+      final t = list[i];
+      list[i] = list[j];
+      list[j] = t;
+    }
+    return list;
+  }();
+
+  UpdateCancel _cancel = UpdateCancel();
+  int _received = 0, _total = 0, _shown = -1;
+  bool _installing = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.autoStart) unawaited(_run());
   }
 
-  final download = downloadAndInstallUpdate(
-    info,
-    onProgress: (r, t) {
-      received = r;
-      total = t;
-      refreshDialog();
-    },
-  ).then((_) {
-    if (dialogOpen && context.mounted) Navigator.of(context, rootNavigator: true).pop();
-  }).catchError((Object e) {
-    error = e.toString();
-    refreshDialog();
-  });
+  @override
+  void dispose() {
+    _cancel.cancelled = true;
+    super.dispose();
+  }
 
-  await showDialog<void>(
-    context: context,
-    barrierDismissible: true,
-    builder: (c) => StatefulBuilder(
-      builder: (c, setStateDialog) {
-        setDialog = setStateDialog;
-        final pct = total > 0 ? (received / total).clamp(0.0, 1.0) : null;
-        final gotMb = (received / (1024 * 1024)).toStringAsFixed(1);
-        final label = error != null
-            ? 'Could not download update.\n$error'
-            : total > 0
-                ? '${(pct! * 100).round()}%  ·  $gotMb / ${(total / (1024 * 1024)).toStringAsFixed(1)} MB'
-                : '$gotMb MB downloaded';
-        return AlertDialog(
-          backgroundColor: surface,
-          title: Text(error != null ? 'Update failed' : 'Updating Kitsu ${info.version}'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (error == null) ...[
-                LinearProgressIndicator(value: pct, color: accent, backgroundColor: const Color(0x26FFFFFF)),
+  int get _percent => _total > 0 ? (_received * 100 ~/ _total).clamp(0, 100) : 0;
+
+  Future<void> _run() async {
+    final cancel = _cancel = UpdateCancel();
+    setState(() { _received = _total = 0; _shown = -1; _installing = false; _error = null; });
+    try {
+      final file = await downloadUpdate(widget.info, cancel: cancel, onProgress: (r, t) {
+        _received = r;
+        _total = t;
+        // Thousands of small pieces arrive. Only a change that can be seen is drawn.
+        final step = r ~/ (512 * 1024);
+        if (mounted && step != _shown) setState(() => _shown = step);
+      });
+      if (file == null || !mounted) return;
+      setState(() => _installing = true);
+      await installUpdate(file, (why) {
+        if (mounted) setState(() { _installing = false; _error = why ?? 'The update was not installed.'; });
+      });
+    } catch (_) {
+      if (mounted) setState(() => _error = 'Could not download the update. Check your internet and try again.');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final lit = (_percent / 100 * _order.length).round();
+    final on = _order.take(lit).toSet();
+    String mb(int n) => (n / 1048576).toStringAsFixed(1);
+    final note = _error ?? (_installing ? 'Download complete. If Android asks, choose Install.' : "Downloading the update. Kitsu will restart when it's done.");
+    return PopScope(
+      canPop: _error != null,
+      child: Dialog(
+        backgroundColor: surface,
+        insetPadding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 480),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(_error == null ? 'Updating Kitsu to ${widget.info.version}' : 'Update failed', style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 4),
+              Text(note, style: const TextStyle(color: muted, fontSize: 14)),
+              if (_error == null) ...[
+                const SizedBox(height: 20),
+                for (var r = 0; r < _rows; r++)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 3),
+                    child: Row(children: [
+                      for (var c = 0; c < _cols; c++)
+                        Expanded(
+                          child: AspectRatio(
+                            aspectRatio: 1,
+                            child: Container(
+                              margin: const EdgeInsets.only(right: 3),
+                              decoration: BoxDecoration(color: on.contains(r * _cols + c) ? accent : const Color(0x1FFFFFFF), borderRadius: BorderRadius.circular(3)),
+                            ),
+                          ),
+                        ),
+                    ]),
+                  ),
                 const SizedBox(height: 12),
+                Row(children: [
+                  Text('$_percent%', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+                  const Spacer(),
+                  Text(_total > 0 ? '${mb(_received)} of ${mb(_total)} MB' : '${mb(_received)} MB', style: const TextStyle(color: muted, fontSize: 14)),
+                ]),
               ],
-              Text(label, style: const TextStyle(color: muted)),
-              if (error == null) ...[
-                const SizedBox(height: 6),
-                const Text('You can hide this and watch progress in your notifications.', style: TextStyle(color: muted, fontSize: 12)),
-              ],
-            ],
+              if (!_installing)
+                Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                    TextButton(onPressed: () => Navigator.pop(context), child: Text(_error != null ? 'Close' : 'Cancel')),
+                    if (_error != null) TextButton(autofocus: true, onPressed: _run, child: const Text('Try again')),
+                  ]),
+                ),
+            ]),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(c),
-              child: Text(error != null ? 'Close' : 'Hide'),
-            ),
-          ],
-        );
-      },
-    ),
-  );
-  dialogOpen = false;
-  setDialog = null;
-  await download;
+        ),
+      ),
+    );
+  }
 }

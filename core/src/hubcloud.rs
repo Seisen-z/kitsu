@@ -36,7 +36,7 @@ async fn get_text(client: &reqwest::Client, url: &str, referer: Option<&str>) ->
     if let Some(r) = referer {
         req = req.header(reqwest::header::REFERER, r);
     }
-    let res = req.send().await.map_err(|e| net(format!("Could not reach HubCloud: {e}")))?;
+    let res = crate::net::send(req).await.map_err(|e| net(format!("Could not reach HubCloud: {e}")))?;
     if !res.status().is_success() {
         return Err(net(format!("HubCloud answered {}", res.status())));
     }

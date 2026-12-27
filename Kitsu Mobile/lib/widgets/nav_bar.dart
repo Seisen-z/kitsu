@@ -117,3 +117,140 @@ class _Tab extends StatelessWidget {
     );
   }
 }
+
+/// Width of the TV side menu while the remote is on the page beside it.
+const tvMenuWidth = 84.0;
+
+/// The TV side menu: a strip of icons that opens to show names while the remote is on it.
+class TvSideNav extends StatelessWidget {
+  const TvSideNav({
+    super.key,
+    required this.items,
+    required this.index,
+    required this.open,
+    required this.nodes,
+    required this.onSelect,
+    required this.onSearch,
+    required this.onNotifications,
+    this.badges = const {},
+    this.unreadNotifications = 0,
+  });
+
+  final List<NavItem> items;
+  final int index;
+  final bool open;
+
+  /// One per page, so the menu can put the remote on the page you are in.
+  final List<FocusNode> nodes;
+  final ValueChanged<int> onSelect;
+  final VoidCallback onSearch;
+  final VoidCallback onNotifications;
+  final Map<int, int> badges;
+  final int unreadNotifications;
+
+  @override
+  Widget build(BuildContext context) => AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOut,
+        width: open ? 232 : tvMenuWidth,
+        decoration: const BoxDecoration(
+          color: Color(0xFF0A0A0A),
+          border: Border(right: BorderSide(color: Color(0x18FFFFFF))),
+        ),
+        clipBehavior: Clip.hardEdge,
+        child: OverflowBox(
+          alignment: Alignment.centerLeft,
+          minWidth: 232,
+          maxWidth: 232,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 24, 16, 20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(left: 17),
+                  child: Text(open ? 'Kitsu' : 'K', style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w800, color: accent, letterSpacing: -0.5)),
+                ),
+                const SizedBox(height: 22),
+                _TvNavButton(icon: Icons.search_rounded, label: 'Search', width: _width, onTap: onSearch),
+                for (var i = 0; i < items.length; i++)
+                  _TvNavButton(
+                    icon: i == index ? items[i].selectedIcon : items[i].icon,
+                    label: items[i].label,
+                    width: _width,
+                    selected: i == index,
+                    node: nodes[i],
+                    badge: badges[i] ?? 0,
+                    onTap: () => onSelect(i),
+                  ),
+                const Spacer(),
+                _TvNavButton(icon: Icons.notifications_none_rounded, label: 'Notifications', width: _width, badge: unreadNotifications, onTap: onNotifications),
+              ],
+            ),
+          ),
+        ),
+      );
+
+  double get _width => open ? 200 : tvMenuWidth - 32;
+}
+
+class _TvNavButton extends StatelessWidget {
+  const _TvNavButton({required this.icon, required this.label, required this.width, required this.onTap, this.selected = false, this.node, this.badge = 0});
+
+  final IconData icon;
+  final String label;
+  final double width;
+  final bool selected;
+  final FocusNode? node;
+  final VoidCallback onTap;
+  final int badge;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = selected ? Colors.white : muted;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Tappable(
+        focusNode: node,
+        onTap: onTap,
+        child: Semantics(
+          button: true,
+          selected: selected,
+          label: label,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeOut,
+            width: width,
+            height: 48,
+            clipBehavior: Clip.hardEdge,
+            decoration: BoxDecoration(color: selected ? const Color(0x33E8203C) : null, borderRadius: BorderRadius.circular(12)),
+            child: OverflowBox(
+              alignment: Alignment.centerLeft,
+              minWidth: 200,
+              maxWidth: 200,
+              child: Row(children: [
+                SizedBox(
+                  width: tvMenuWidth - 32,
+                  child: Stack(alignment: Alignment.center, children: [
+                    Icon(icon, size: 24, color: selected ? accent : color),
+                    if (badge > 0) Positioned(right: 6, top: 5, child: _count()),
+                  ]),
+                ),
+                const SizedBox(width: 6),
+                Text(label, style: TextStyle(fontSize: 16, fontWeight: selected ? FontWeight.w700 : FontWeight.w500, color: color)),
+              ]),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _count() => Container(
+        constraints: const BoxConstraints(minWidth: 16, minHeight: 16),
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(color: accent, borderRadius: BorderRadius.circular(999)),
+        child: Text(badge > 99 ? '99+' : '$badge', style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.w700, height: 1)),
+      );
+}

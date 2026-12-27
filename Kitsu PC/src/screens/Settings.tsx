@@ -10,11 +10,6 @@ import type { CoreError } from "../types";
 import { UpdateButton, updateLabel, useAppVersion, useUpdateState } from "../updates";
 import { usePlayerPrefs, type Fit, type SubSize, type SubStyle } from "./playerPrefs";
 
-const LANGUAGES = [
-  ["en", "English"], ["ja", "Japanese"], ["es", "Spanish"], ["pt", "Portuguese"], ["fr", "French"],
-  ["de", "German"], ["it", "Italian"], ["ar", "Arabic"], ["ru", "Russian"], ["ko", "Korean"], ["zh", "Chinese"],
-];
-
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section className="mt-8">
@@ -55,7 +50,6 @@ export function Settings() {
   const version = useAppVersion();
   const [prefs, setPrefs] = usePlayerPrefs();
   const [codec, setCodec] = useCodec();
-  const [language, setLanguage] = useState("en");
   const [alerts, setAlerts] = useState(false);
   const [autoDl, setAutoDl] = useState(false);
   const [startup, setStartup] = useState(false);
@@ -67,7 +61,6 @@ export function Settings() {
   const [error, setError] = useState<CoreError | null>(null);
 
   useEffect(() => {
-    api.getSetting("subtitle_language").then((v) => v && setLanguage(v), () => {});
     api.getSetting("discord_presence").then((v) => setDiscord(v !== "off"), () => {});
     api.getSetting("notify_episodes").then((v) => setAlerts(v === "on"), () => {});
     api.getSetting("auto_download").then((v) => setAutoDl(v === "on"), () => {});
@@ -103,7 +96,6 @@ export function Settings() {
       return `Imported ${r.watchlist} list entries and ${r.progress} episodes`;
     });
 
-  const select = "h-10 rounded-s bg-field px-3 text-body text-text outline-none focus-visible:outline-2 focus-visible:outline-accent";
 
   return (
     <div className="mx-auto max-w-3xl p-8 pb-16">
@@ -184,19 +176,6 @@ export function Settings() {
       </Section>
 
       <Section title="Subtitles">
-        <Row title="Language" hint="Chosen when a video has subtitles in this language.">
-          <select
-            aria-label="Subtitle language"
-            value={LANGUAGES.some(([c]) => c === language) ? language : "en"}
-            onChange={(e) => {
-              setLanguage(e.target.value);
-              void api.setSetting("subtitle_language", e.target.value).catch(() => {});
-            }}
-            className={select}
-          >
-            {LANGUAGES.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
-          </select>
-        </Row>
         <Row title="Size">
           <Segmented<SubSize> label="Subtitle size" items={[{ id: "small", label: "Small" }, { id: "medium", label: "Medium" }, { id: "large", label: "Large" }]} value={prefs.subSize} onChange={(subSize) => setPrefs({ subSize })} />
         </Row>

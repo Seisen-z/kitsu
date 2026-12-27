@@ -10,6 +10,7 @@ pub mod error;
 pub mod hls;
 pub mod link;
 pub mod model;
+mod net;
 pub mod opensubs;
 pub mod play;
 pub mod seisen;

@@ -72,7 +72,7 @@ const _autoQualities = ['1080p', '720p', '2160p', '480p', '360p'];
 /// The order Auto tries movie and TV releases in: 1080p, then 720p, then 4K. Inside a quality, files that play
 /// easily (MP4, H.264) come before HEVC, remux, HDR, Dolby Vision and DTS.
 List<Json> autoOrder(List<Json> list) {
-  final hard = RegExp(r'hevc|x265|h\.?265|remux|\bdv\b|dolby vision|hdr|10.?bit|dts', caseSensitive: false);
+  final hard = RegExp(r'hevc|x265|h\.?265|\bav1\b|truehd|remux|\bdv\b|dolby vision|hdr|10.?bit|dts', caseSensitive: false);
   final mp4 = RegExp('mp4', caseSensitive: false);
   int score(Json c) {
     final q = _autoQualities.indexOf(c['quality'] as String? ?? '');

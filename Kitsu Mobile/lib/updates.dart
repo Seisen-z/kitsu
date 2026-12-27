@@ -5,7 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 
-import 'alerts.dart';
+/// Where new versions are listed. Another address can be built in to try an update without publishing one.
+const _releases = String.fromEnvironment('KITSU_RELEASES', defaultValue: 'https://api.github.com/repos/Seisen-z/kitsu/releases?per_page=30');
 
 const _updaterChannel = MethodChannel('kitsu/updater');
 
@@ -21,57 +22,76 @@ class UpdateInfo {
   bool get isApk => url.toLowerCase().split('?').first.endsWith('.apk');
 }
 
-/// Downloads the update APK into the app cache, shows ongoing progress in the notification shade,
-/// and launches the Android package installer when complete.
-Future<void> downloadAndInstallUpdate(
-  UpdateInfo info, {
-  void Function(int received, int total)? onProgress,
-}) async {
+/// Stops a download that is under way.
+class UpdateCancel {
+  bool cancelled = false;
+}
+
+/// Downloads the update into the app's cache. When the connection drops it carries on from where it was.
+/// Returns null when it was cancelled.
+Future<File?> downloadUpdate(UpdateInfo info, {required void Function(int received, int total) onProgress, UpdateCancel? cancel}) async {
   final dir = Directory('${(await getTemporaryDirectory()).path}/updates');
-  if (!await dir.exists()) await dir.create(recursive: true);
+  if (await dir.exists()) await dir.delete(recursive: true);
+  await dir.create(recursive: true);
   final file = File('${dir.path}/kitsu-${info.version}.apk');
-  if (await file.exists()) await file.delete();
+  await fetchWithResume(Uri.parse(info.url), file, onProgress: onProgress, cancel: cancel);
+  return cancel?.cancelled ?? false ? null : file;
+}
 
+/// Saves [url] to [file]. Each time some more arrived, the tries start over; five in a row without any is a failure.
+Future<void> fetchWithResume(Uri url, File file, {required void Function(int received, int total) onProgress, UpdateCancel? cancel, Duration pause = const Duration(seconds: 2)}) async {
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+  var received = 0, total = 0, misses = 0;
+  bool stopped() => cancel?.cancelled ?? false;
   try {
-    final req = await client.getUrl(Uri.parse(info.url));
-    req.headers.set('User-Agent', 'Kitsu');
-    final res = await req.close().timeout(const Duration(seconds: 30));
-    if (res.statusCode != 200) {
-      throw HttpException('Download failed (status ${res.statusCode})');
-    }
-    final total = res.contentLength > 0 ? res.contentLength : 0;
-    var received = 0;
-    var lastNotifyAt = DateTime.fromMillisecondsSinceEpoch(0);
-    var lastPct = -1;
-    await showUpdateProgress(info.version, 0, total);
-    onProgress?.call(0, total);
-
-    final sink = file.openWrite();
-    try {
-      await for (final chunk in res) {
-        sink.add(chunk);
-        received += chunk.length;
-        onProgress?.call(received, total);
-        final now = DateTime.now();
-        final pct = total > 0 ? ((received * 100) ~/ total).clamp(0, 100) : -1;
-        if (pct != lastPct && now.difference(lastNotifyAt) >= const Duration(milliseconds: 300)) {
-          lastPct = pct;
-          lastNotifyAt = now;
-          await showUpdateProgress(info.version, received, total);
+    while (!stopped()) {
+      final before = received;
+      try {
+        final req = await client.getUrl(url);
+        req.headers.set('User-Agent', 'Kitsu');
+        if (received > 0) req.headers.set('Range', 'bytes=$received-');
+        final res = await req.close().timeout(const Duration(seconds: 30));
+        if (res.statusCode != 200 && res.statusCode != 206) throw HttpException('Download failed (status ${res.statusCode})');
+        // A server that does not carry on sends the whole file again.
+        if (res.statusCode == 200) received = 0;
+        if (res.contentLength > 0) total = received + res.contentLength;
+        onProgress(received, total);
+        final sink = file.openWrite(mode: received > 0 ? FileMode.append : FileMode.write);
+        try {
+          await for (final chunk in res.timeout(const Duration(seconds: 30))) {
+            if (stopped()) return;
+            sink.add(chunk);
+            received += chunk.length;
+            onProgress(received, total);
+          }
+        } finally {
+          await sink.close();
         }
+        if (total == 0 || received >= total) return;
+        throw const HttpException('The connection dropped');
+      } catch (_) {
+        misses = received > before ? 0 : misses + 1;
+        if (misses >= 5) rethrow;
+        // What reached the disk is what counts.
+        received = await file.exists() ? await file.length() : 0;
+        await Future<void>.delayed(pause);
       }
-      await sink.flush();
-    } finally {
-      await sink.close();
     }
-    await showUpdateDone(info.version);
-    await _updaterChannel.invokeMethod('installApk', {'path': file.path});
-  } catch (e) {
-    await showUpdateDone(info.version, error: 'Could not download update.');
-    rethrow;
   } finally {
-    client.close();
+    client.close(force: true);
+  }
+}
+
+/// Hands the file to Android. Kitsu closes when the install succeeds and opens again by itself.
+/// [onFailed] gets null when the viewer said no to Android's question, otherwise what went wrong.
+Future<void> installUpdate(File file, void Function(String? why) onFailed) async {
+  _updaterChannel.setMethodCallHandler((call) async {
+    if (call.method == 'installFailed') onFailed(call.arguments as String?);
+  });
+  try {
+    await _updaterChannel.invokeMethod('installApk', {'path': file.path});
+  } on PlatformException catch (e) {
+    onFailed(e.message ?? 'Android could not install the update');
   }
 }
 
@@ -96,7 +116,7 @@ Future<UpdateInfo?> checkForUpdate() async {
   final mine = await installedVersion();
   final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
   try {
-    final req = await client.getUrl(Uri.parse('https://api.github.com/repos/Seisen-z/kitsu/releases?per_page=30'));
+    final req = await client.getUrl(Uri.parse(_releases));
     req.headers.set('Accept', 'application/vnd.github+json');
     req.headers.set('User-Agent', 'Kitsu');
     final res = await req.close().timeout(const Duration(seconds: 20));

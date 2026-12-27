@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../theme.dart';
+import '../tv.dart';
 import 'ui.dart';
 
 /// A titled group of rows on a rounded surface.
@@ -45,6 +46,16 @@ class SettingRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // With a remote the whole row is one target, so it is easy to see and to reach.
+    final control = trailing;
+    final act = onTap ??
+        (!isTv
+            ? null
+            : control is KitsuSwitch
+                ? () => control.onChanged(!control.on)
+                : control is RowButton
+                    ? control.onTap
+                    : null);
     final row = Container(
       constraints: const BoxConstraints(minHeight: 68),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -59,11 +70,11 @@ class SettingRow extends StatelessWidget {
               ],
             ),
           ),
-          if (trailing != null) ...[const SizedBox(width: 12), trailing!],
+          if (control != null) ...[const SizedBox(width: 12), isTv ? ExcludeFocus(child: control) : control],
         ],
       ),
     );
-    return onTap == null ? row : Tappable(onTap: onTap, child: row);
+    return act == null ? row : Tappable(onTap: act, child: row);
   }
 }
 
@@ -75,8 +86,8 @@ class KitsuSwitch extends StatelessWidget {
   final ValueChanged<bool> onChanged;
 
   @override
-  Widget build(BuildContext context) => GestureDetector(
-        behavior: HitTestBehavior.opaque,
+  Widget build(BuildContext context) => Tappable(
+        focusRadius: 8,
         onTap: () => onChanged(!on),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 160),

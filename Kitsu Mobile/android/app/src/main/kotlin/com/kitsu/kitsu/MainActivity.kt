@@ -1,38 +1,49 @@
 package com.kitsu.kitsu
 
-import android.content.Intent
-import androidx.core.content.FileProvider
+import android.app.UiModeManager
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import kotlin.concurrent.thread
 
 class MainActivity : FlutterActivity() {
+    private fun isTelevision(): Boolean {
+        val uiMode = getSystemService(UI_MODE_SERVICE) as? UiModeManager
+        if (uiMode?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION) return true
+        val pm = packageManager
+        return pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            pm.hasSystemFeature("amazon.hardware.fire_tv")
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "kitsu/updater")
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "kitsu/device")
             .setMethodCallHandler { call, result ->
-                if (call.method == "installApk") {
-                    val path = call.argument<String>("path")
-                    if (path.isNullOrEmpty()) {
-                        result.error("INVALID_ARGS", "Missing APK path", null)
-                        return@setMethodCallHandler
-                    }
-                    try {
-                        val file = File(path)
-                        val uri = FileProvider.getUriForFile(this, "${applicationContext.packageName}.fileprovider", file)
-                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(uri, "application/vnd.android.package-archive")
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                        startActivity(intent)
-                        result.success(true)
-                    } catch (e: Exception) {
-                        result.error("INSTALL_FAILED", e.message ?: "Could not start installer", null)
-                    }
+                if (call.method == "isTv") {
+                    result.success(isTelevision())
                 } else {
                     result.notImplemented()
                 }
             }
+        Updater.clearNote(this)
+        val updater = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "kitsu/updater")
+        Updater.onFailed = { updater.invokeMethod("installFailed", it) }
+        updater.setMethodCallHandler { call, result ->
+            if (call.method != "installApk") return@setMethodCallHandler result.notImplemented()
+            val path = call.argument<String>("path")
+            if (path.isNullOrEmpty()) return@setMethodCallHandler result.error("INVALID_ARGS", "Missing APK path", null)
+            // Copying the file takes a few seconds on a TV, so it happens off the main thread.
+            thread {
+                try {
+                    Updater.install(applicationContext, File(path))
+                    runOnUiThread { result.success(true) }
+                } catch (e: Exception) {
+                    runOnUiThread { result.error("INSTALL_FAILED", "Android could not install the update", null) }
+                }
+            }
+        }
     }
 }

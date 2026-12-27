@@ -68,7 +68,7 @@ pub async fn list(imdb: &str, season: u32, episode: u32, release: Option<&str>) 
 /// The same lookup against any Stremio addon's `/subtitles` route, such as the movie addon the app streams from.
 pub async fn list_at(base: &str, imdb: &str, season: u32, episode: u32, release: Option<&str>, wait: Duration) -> Result<Vec<Listing>> {
     let url = if season == 0 { format!("{base}/movie/{imdb}.json") } else { format!("{base}/series/{imdb}:{season}:{episode}.json") };
-    let json: Value = client().get(url).timeout(wait).send().await.map_err(net)?.json().await.map_err(net)?;
+    let json: Value = crate::net::send(client().get(url).timeout(wait)).await.map_err(net)?.json().await.map_err(net)?;
     Ok(pick_best(&json, release))
 }
 
@@ -77,7 +77,7 @@ pub async fn fetch(url: &str) -> Result<Vec<Cue>> {
     if !is_safe_subtitle_url(url) {
         return Err(CoreError::new(ErrorKind::Invalid, "Subtitle URL is not allowed"));
     }
-    let text = client().get(url).send().await.map_err(net)?.text().await.map_err(net)?;
+    let text = crate::net::send(client().get(url)).await.map_err(net)?.text().await.map_err(net)?;
     let mut seen = std::collections::HashSet::new();
     // Some files repeat a line at the same time. It would show twice, so only the first is kept.
     Ok(parse_srt(&text).into_iter().filter(|c| seen.insert((c.start.to_bits(), c.text.clone()))).collect())

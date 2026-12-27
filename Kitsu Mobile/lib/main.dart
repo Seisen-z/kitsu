@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -13,6 +14,7 @@ import 'screens/search.dart';
 import 'screens/settings.dart';
 import 'src/rust/frb_generated.dart';
 import 'theme.dart';
+import 'tv.dart';
 import 'update_dialog.dart';
 import 'updates.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -21,6 +23,10 @@ import 'widgets/ui.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await detectTv();
+  if (isTv) {
+    await SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
+  }
   MediaKit.ensureInitialized();
   try {
     await RustLib.init();
@@ -43,15 +49,17 @@ Future<void> main() async {
     return;
   }
   await loadImageBase();
-  // Keep more pictures in memory, so scrolling back never reloads them.
-  PaintingBinding.instance.imageCache.maximumSize = 2000;
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 400 << 20;
+  // Keep more pictures in memory on phones, but stay lean on low-RAM TV sticks.
+  PaintingBinding.instance.imageCache.maximumSize = isTv ? 250 : 2000;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = isTv ? (48 << 20) : (400 << 20);
   // Picks up downloads that were running when the app closed.
   downloads.refresh();
   applyAlerts().catchError((_) {});
   startOpenChecks();
   runApp(const KitsuApp());
 }
+
+final _tvPolicy = tvTraversal();
 
 class KitsuApp extends StatelessWidget {
   const KitsuApp({super.key});
@@ -61,6 +69,13 @@ class KitsuApp extends StatelessWidget {
         title: 'Kitsu',
         debugShowCheckedModeBanner: false,
         theme: kitsuTheme(),
+        builder: !isTv
+            ? null
+            : (context, child) => MediaQuery(
+                  // Every page already keeps clear of this padding, so on TVs it doubles as the safe area.
+                  data: MediaQuery.of(context).copyWith(padding: tvEdge, viewPadding: tvEdge),
+                  child: FocusTraversalGroup(policy: _tvPolicy, child: child!),
+                ),
         home: const Shell(),
       );
 }
@@ -102,6 +117,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    for (final n in [..._tabNodes, ..._pages, _menu]) { n.dispose(); }
     super.dispose();
   }
 
@@ -156,7 +172,7 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
           content: Text('Kitsu ${found.version} is ready. Updating keeps your list and downloads.'),
           actions: [
             TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Later')),
-            TextButton(onPressed: () => Navigator.pop(c, true), child: const Text('Update')),
+            TextButton(autofocus: isTv, onPressed: () => Navigator.pop(c, true), child: const Text('Update')),
           ],
         ),
       );
@@ -179,6 +195,131 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     });
   }
 
+  // ---- TV: the remote is either on the side menu or on the page ----
+
+  final _menu = FocusScopeNode(debugLabel: 'menu');
+  final _tabNodes = [for (final i in items) FocusNode(debugLabel: i.label)];
+
+  /// Each page remembers where the remote was on it.
+  final _pages = [for (final i in items) FocusScopeNode(debugLabel: '${i.label} page')];
+
+  void _toMenu() => _tabNodes[tab].requestFocus();
+
+  void _toPage() {
+    final page = _pages[tab];
+    final targets = page.traversalDescendants.where((n) => n is! FocusScopeNode);
+    if (page.focusedChild != null) {
+      page.requestFocus();
+    } else if (targets.isNotEmpty) {
+      targets.first.requestFocus();
+    } else if (tab != 3) {
+      // Still loading: wait here, and the page takes the remote when it is ready. An empty Downloads page has nothing to go to.
+      page.requestFocus();
+    }
+  }
+
+  void _tvSelect(int i) {
+    setState(() { navTab = i; tab = i; });
+    // The page can only be focused once it is the one on show.
+    WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted && tab == i) _toPage(); });
+  }
+
+  KeyEventResult _menuKey(FocusNode _, KeyEvent event) {
+    if (event is KeyUpEvent) return KeyEventResult.ignored;
+    if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
+      _toPage();
+      return KeyEventResult.handled;
+    }
+    return event.logicalKey == LogicalKeyboardKey.arrowLeft ? KeyEventResult.handled : KeyEventResult.ignored;
+  }
+
+  KeyEventResult _pageKey(FocusNode _, KeyEvent event) {
+    if (event is KeyUpEvent || event.logicalKey != LogicalKeyboardKey.arrowLeft) return KeyEventResult.ignored;
+    final at = FocusManager.instance.primaryFocus;
+    if (at == null || at is FocusScopeNode || !at.focusInDirection(TraversalDirection.left)) {
+      // Holding left stops at the first item, so a fast scroll back does not open the menu.
+      if (event is KeyDownEvent) _toMenu();
+    }
+    return KeyEventResult.handled;
+  }
+
+  /// Back goes from the page to the menu, then to the first page, then out of the app.
+  void _tvBack() {
+    if (!_menu.hasFocus) {
+      _toMenu();
+    } else if (tab != 0) {
+      setState(() { navTab = 0; tab = 0; });
+      _tabNodes[0].requestFocus();
+    } else {
+      SystemNavigator.pop();
+    }
+  }
+
+  Widget _tvShell(int ongoing) => PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) { if (!didPop) _tvBack(); },
+        child: Scaffold(
+          body: MediaQuery.removePadding(
+            context: context,
+            removeLeft: true,
+            child: Stack(children: [
+              Positioned.fill(
+                left: tvMenuWidth,
+                child: Focus(
+                  canRequestFocus: false,
+                  skipTraversal: true,
+                  onKeyEvent: _pageKey,
+                  child: IndexedStack(index: tab, children: [
+                    for (var i = 0; i < _tabScreens.length; i++)
+                      ExcludeFocus(excluding: tab != i, child: FocusScope(node: _pages[i], autofocus: i == 0, child: _tabScreens[i])),
+                  ]),
+                ),
+              ),
+              // The page dims while the menu is open, so it is clear where the remote is.
+              Positioned.fill(
+                left: tvMenuWidth,
+                child: IgnorePointer(
+                  child: AnimatedOpacity(opacity: tvMenuFocused ? 1 : 0, duration: snap, child: const ColoredBox(color: Color(0x8A000000))),
+                ),
+              ),
+              Positioned(
+                left: 0,
+                top: 0,
+                bottom: 0,
+                child: Focus(
+                  canRequestFocus: false,
+                  skipTraversal: true,
+                  onKeyEvent: _menuKey,
+                  onFocusChange: (v) => setState(() => tvMenuFocused = v),
+                  child: FocusScope(
+                    node: _menu,
+                    child: TvSideNav(
+                      items: items,
+                      index: navTab,
+                      open: tvMenuFocused,
+                      nodes: _tabNodes,
+                      onSelect: _tvSelect,
+                      onSearch: () => _open(SearchScreen(scope: tab < 3 ? tab : 0)),
+                      onNotifications: _openNotifications,
+                      badges: {if (ongoing > 0) 3: ongoing},
+                      unreadNotifications: _unreadNotifications,
+                    ),
+                  ),
+                ),
+              ),
+            ]),
+          ),
+        ),
+      );
+
+  static const _tabScreens = [
+    AnimeScreen(),
+    CinemaScreen(kind: 'Movie', title: 'Movies'),
+    CinemaScreen(kind: 'Series', title: 'TV Shows'),
+    DownloadsScreen(),
+    SettingsScreen(),
+  ];
+
   void _open(Widget screen) => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => screen));
 
   @override
@@ -186,19 +327,11 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
         listenable: downloads,
         builder: (context, _) {
           final ongoing = downloads.items.where((d) => d['state'] != 'done' && d['state'] != 'failed').length;
+          if (isTv) return _tvShell(ongoing);
           return Scaffold(
             body: Stack(
               children: [
-                IndexedStack(
-                  index: tab,
-                  children: const [
-                    AnimeScreen(),
-                    CinemaScreen(kind: 'Movie', title: 'Movies'),
-                    CinemaScreen(kind: 'Series', title: 'TV Shows'),
-                    DownloadsScreen(),
-                    SettingsScreen(),
-                  ],
-                ),
+                IndexedStack(index: tab, children: _tabScreens),
                 if (tab < 3)
                   Positioned(
                     top: MediaQuery.paddingOf(context).top + 8,

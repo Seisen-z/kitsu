@@ -14,18 +14,115 @@ import '../format.dart';
 import '../downloads.dart';
 import '../playback.dart';
 import '../theme.dart';
+import '../tv.dart';
 import '../widgets/ui.dart';
 
 const _saveEvery = Duration(seconds: 5);
-const _hideAfter = Duration(seconds: 3);
+// A remote is slower than a finger: finding the right button takes a few presses.
+Duration get _hideAfter => Duration(seconds: isTv ? 5 : 3);
 const _speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
-const _firstOutsideId = 1000000; // core: subtitle tracks from outside files start here
 
 const _languageNames = {
   'en': ['eng', 'english'], 'ja': ['jpn', 'japanese'], 'es': ['spa', 'spanish'], 'pt': ['por', 'portuguese'],
   'fr': ['fre', 'fra', 'french'], 'de': ['ger', 'deu', 'german'], 'it': ['ita', 'italian'], 'ar': ['ara', 'arabic'],
-  'ru': ['rus', 'russian'], 'ko': ['kor', 'korean'], 'zh': ['chi', 'zho', 'chinese'],
+  'ru': ['rus', 'russian'], 'ko': ['kor', 'korean'], 'zh': ['chi', 'zho', 'zht', 'zhe', 'zhc', 'chinese'],
+  'hi': ['hin', 'hindi'], 'tr': ['tur', 'turkish'], 'th': ['tha', 'thai'], 'vi': ['vie', 'vietnamese'],
+  'id': ['ind', 'indonesian'], 'ta': ['tam', 'tamil'], 'te': ['tel', 'telugu'], 'pl': ['pol', 'polish'],
+  'nl': ['dut', 'nld', 'dutch'], 'ms': ['may', 'msa', 'malay'], 'fil': ['tl', 'tgl', 'filipino'],
 };
+
+/// One short code for a language, however the video writes it: "jpn", "ja-JP" and "Japanese" are all "ja".
+String langCode(String? raw) {
+  final l = (raw ?? '').trim().toLowerCase().split(RegExp(r'[-_\s]')).first;
+  if (l == 'pob') return 'pt';
+  if (l == 'spl') return 'es';
+  for (final e in _languageNames.entries) {
+    if (e.key == l || e.value.contains(l)) return e.key;
+  }
+  return l == 'und' ? '' : l;
+}
+
+/// The languages to play a title's sound in, best first. Japanese and Korean titles keep their own sound (with
+/// English subtitles), and so does all anime. Everything else plays in English when it can.
+List<String> soundOrder(String? country, {required bool anime}) {
+  if (anime) return const ['ja', 'ko', 'zh', 'en'];
+  final origin = languageOfCountry(country);
+  return origin == 'ja' || origin == 'ko' ? [origin!, 'en'] : ['en', ?origin];
+}
+
+/// True when a Japanese or Korean title came with dubbed sound only. Tracks that do not say their language may be
+/// the original, so they count as it.
+bool dubbedOnly<T>(Iterable<T> sounds, String? country, String? Function(T) languageOf, String? Function(T) titleOf) {
+  final origin = languageOfCountry(country);
+  if (origin != 'ja' && origin != 'ko' || sounds.isEmpty) return false;
+  return sounds.every((t) => langCode(languageOf(t)).isNotEmpty) && bestInLanguage(sounds, origin!, languageOf, titleOf) == null;
+}
+
+/// Whether a release may have sound in [language], going by what its label says.
+bool mayHaveSound(Json release, String language) {
+  final label = (release['label'] as String? ?? '').toLowerCase();
+  // KissKH sometimes lists a different show under the same name, so it never counts as the better source.
+  if (label.contains('kisskh')) return false;
+  final sound = RegExp(r'audio:([^·]+)').firstMatch(label)?.group(1);
+  if (sound == null || RegExp('multi|dual|original').hasMatch(sound)) return true;
+  return (_languageNames[language] ?? const []).any((n) => n.length > 3 && sound.contains(n));
+}
+
+/// Releases that may have sound in [language] first, KissKH last.
+List<Json> soundFirst(List<Json> list, String language) {
+  bool kiss(Json r) => (r['label'] as String? ?? '').toLowerCase().contains('kisskh');
+  return [
+    ...list.where((r) => mayHaveSound(r, language)),
+    ...list.where((r) => !mayHaveSound(r, language) && !kiss(r)),
+    ...list.where(kiss),
+  ];
+}
+
+/// Only the tracks in [languages]. When there are none, the ones that do not say their language, which may well be it.
+List<T> onlyIn<T>(Iterable<T> list, Set<String> languages, String? Function(T) languageOf, String? Function(T) titleOf) {
+  final known = [for (final t in list) if (languages.any((l) => bestInLanguage([t], l, languageOf, titleOf) != null)) t];
+  if (known.isNotEmpty) return known;
+  bool names(T t) => _languageNames.keys.any((l) => bestInLanguage([t], l, languageOf, titleOf) != null);
+  return [for (final t in list) if (langCode(languageOf(t)).isEmpty && !names(t)) t];
+}
+
+/// A track's name, or nothing when it is only the web address of whoever made the file.
+String trackTitle(String? title) {
+  final t = (title ?? '').trim();
+  return RegExp(r'^\S+\.(tv|com|net|org|to|me|cc|in|co|xyz|info|lol|ws)$', caseSensitive: false).hasMatch(t) ? '' : t;
+}
+
+/// The language a title was most likely made in. Of several countries the first one is the main one.
+String? languageOfCountry(String? country) {
+  final c = (country ?? '').split(',').first.trim().toLowerCase();
+  const spoken = {
+    'korea': 'ko', 'japan': 'ja', 'china': 'zh', 'taiwan': 'zh', 'hong kong': 'zh', 'india': 'hi', 'spain': 'es', 'mexico': 'es',
+    'argentina': 'es', 'france': 'fr', 'germany': 'de', 'italy': 'it', 'thailand': 'th', 'turkey': 'tr', 'russia': 'ru',
+    'brazil': 'pt', 'portugal': 'pt', 'united states': 'en', 'usa': 'en', 'united kingdom': 'en', 'canada': 'en', 'australia': 'en',
+  };
+  if (c.isEmpty) return null;
+  return spoken.entries.where((e) => c.contains(e.key)).firstOrNull?.value;
+}
+
+/// How far a track is from the plain one: full subtitles first, then those for the hard of hearing, and the ones
+/// that only translate signs or songs last. The same goes for sound with commentary.
+int trackRank(String? title) {
+  final t = (title ?? '').toLowerCase();
+  if (RegExp(r'forced|\bsigns?\b|\bsongs?\b|comment|descri').hasMatch(t)) return 2;
+  return RegExp(r'\bsdh\b|\bcc\b|hearing').hasMatch(t) ? 1 : 0;
+}
+
+/// The best of [list] that is in [language], or null. Earlier ones win when they are equally good.
+T? bestInLanguage<T>(Iterable<T> list, String language, String? Function(T) languageOf, String? Function(T) titleOf) {
+  T? best;
+  for (final t in list) {
+    final own = langCode(languageOf(t));
+    // Some tracks only say their language in their name.
+    final same = own.isNotEmpty ? own == language : (_languageNames[language]?.any((n) => n.length > 3 && (titleOf(t) ?? '').toLowerCase().contains(n)) ?? false);
+    if (same && (best == null || trackRank(titleOf(t)) < trackRank(titleOf(best)))) best = t;
+  }
+  return best;
+}
 
 /// One subtitle choice: a track inside the video (played by the player itself)
 /// or a file from outside (cues from the core, for movies and shows).
@@ -52,7 +149,7 @@ class PlayerScreen extends StatefulWidget {
 }
 
 class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver {
-  late final Player player = Player(configuration: const PlayerConfiguration(title: 'Kitsu', bufferSize: 256 * 1024 * 1024));
+  late final Player player = Player(configuration: PlayerConfiguration(title: 'Kitsu', bufferSize: isTv ? 32 * 1024 * 1024 : 256 * 1024 * 1024));
   late final VideoController video = VideoController(player);
   final subs = <StreamSubscription>[];
 
@@ -73,6 +170,16 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   // Auto on movies and TV: a release that fails, or is the wrong video, hands over to the next one.
   bool autoMode = true;
+  String? _wantQuality; // the movie quality picked by hand, so another release of it can step in
+
+  /// Sources that did not open or never started playing. Auto does not pick them again.
+  final _failed = <String>{};
+  int _handovers = 0;
+
+  // Looking for a source with the original sound of a Japanese or Korean title.
+  int _soundTries = 0;
+  String? _dubbed; // the first source that at least has English, for when none has the original
+  bool _soundSettled = false;
   bool _lengthChecked = false;
 
   // Playback state.
@@ -82,7 +189,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   final position = ValueNotifier(Duration.zero);
   final buffered = ValueNotifier(Duration.zero);
   double speed = 1;
-  bool controls = true;
+  bool _controlsOn = true;
+  bool get controls => _controlsOn;
+  set controls(bool on) {
+    _controlsOn = on;
+    _videoKey.currentState?.setSubtitleViewPadding(_subtitlePadding);
+  }
+  final _videoKey = GlobalKey<VideoState>();
   bool locked = false; // controls and gestures are off until the lock is tapped
   bool lockShown = false;
   Timer? lockTimer;
@@ -91,6 +204,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   Timer? hideTimer, toastTimer, saveTimer, readyTimer, skipTimer;
   bool finished = false;
   bool _checkedResume = false;
+  bool _moved = false; // the viewer chose a place in the video
   int playedMs = 0; // time spent actually playing in this session
   bool leaving = false;
   int attempt = 0;
@@ -134,7 +248,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     VolumeController.instance.showSystemUI = false;
     // Read once up front so a slide starts at once, from the real level, instead of waiting on the phone.
     VolumeController.instance.getVolume().then((v) => _volume = v, onError: (_) {});
-    ScreenBrightness.instance.application.then((v) => _brightness = v, onError: (_) {});
+    if (!isTv) ScreenBrightness.instance.application.then((v) => _brightness = v, onError: (_) {});
     _listen();
     _start();
   }
@@ -162,8 +276,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           final minValid = expected != null ? expected * 0.8 : 600.0;
           if (!_checkedResume && v.inSeconds >= minValid) {
             _checkedResume = true;
-            if (resume > 0 && resume >= v.inSeconds - 30) player.seek(Duration.zero);
+            if (resume > 0 && resume >= v.inSeconds - 30) {
+              _startAt = null;
+              player.seek(Duration.zero);
+            }
           }
+          // The video is loaded now. Its own tracks are listed at about the same moment, so give them a chance first.
+          Future.delayed(const Duration(milliseconds: 400), _autoPick);
         }
       }),
       player.stream.position.listen(_onPosition),
@@ -171,7 +290,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       player.stream.width.listen((w) => (w ?? 0) > 0 && mounted ? setState(() => picture = true) : null),
       player.stream.rate.listen((v) => mounted ? setState(() => speed = v) : null),
       player.stream.tracks.listen((t) {
-        debugPrint('KITSU tracks: video=${t.video.length} audio=${t.audio.map((a) => '${a.id}:${a.language}:${a.title}').toList()} sub=${t.subtitle.map((a) => '${a.id}:${a.language}:${a.title}').toList()}');
+        debugPrint('KITSU tracks: video=${t.video.length} audio=${t.audio.map((a) => '${a.id}:${a.language}:${a.title}').toList()} sub=${t.subtitle.map((a) => '${a.id}:${a.language}:${a.title}').toList()} codecs=${[...t.video, ...t.audio].map((a) => a is VideoTrack ? a.codec : (a as AudioTrack).codec).nonNulls.toList()}');
         if (!mounted) return;
         setState(() {});
         _autoPick();
@@ -192,9 +311,15 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         if (!mounted || e.isEmpty || leaving) return;
         // The player also reports small problems while the video plays fine (a stray track, a subtitle it cannot read).
         // Only a video that never started is a failure, so wait a moment and check that it really is not playing.
+        final id = attempt;
         Future.delayed(const Duration(seconds: 4), () {
-          if (!mounted || leaving || playing || picture || position.value > const Duration(seconds: 1)) return;
-          setState(() => error = "This video isn't available right now. Try again.");
+          if (!mounted || leaving || id != attempt || picture) return;
+          if (!playing) return _sourceFailed();
+          // It says it is playing but shows nothing. A torrent may just be slow. Anything else gets a little longer.
+          if (magnet?.startsWith('magnet:') ?? false) return;
+          Future.delayed(const Duration(seconds: 25), () {
+            if (mounted && !leaving && id == attempt && !picture) _sourceFailed();
+          });
         });
       }),
     ]);
@@ -214,35 +339,81 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         if (duration > Duration.zero && !_aniSkipLoaded) unawaited(_loadAniSkip());
       }, onError: (_) {}));
       // Movies and TV never reuse a remembered release: Auto picks again, so a bad one is not stuck.
-      var input = widget.input ?? magnet ?? downloads.savedMagnet(widget.anime, widget.episode) ?? (cinema ? null : await savedMirror(widget.anime, widget.episode));
+      String? usable(String? m) => m == null || _failed.contains(m) ? null : m;
+      var input = usable(widget.input) ?? usable(magnet) ?? usable(downloads.savedMagnet(widget.anime, widget.episode)) ?? (cinema ? null : usable(await savedMirror(widget.anime, widget.episode)));
       if (id != attempt || !mounted) return;
-      if (input == null) {
-        mirrors = await findReleases(widget.anime, widget.episode);
+      Json? h;
+      Object? firstError;
+      if (input != null) {
+        try {
+          h = await _open(input, id);
+        } catch (e) {
+          // A source the viewer picked by hand is not swapped for another one behind their back.
+          if (!autoMode && _wantQuality == null) rethrow;
+          firstError = e;
+          _failed.add(input);
+        }
         if (id != attempt || !mounted) return;
-        if (mirrors!.isEmpty) return _fail('No releases found for this episode yet.');
-        input = mirrors!.first['magnet'] as String;
+      }
+      if (h == null) {
+        setState(() => status = 'Finding the video');
+        try {
+          mirrors = await findReleases(widget.anime, widget.episode);
+        } catch (e) {
+          throw firstError ?? e;
+        }
+        if (id != attempt || !mounted) return;
+        // The country says which sound to look for. It comes with the details, so give those a moment.
+        for (var i = 0; cinema && details == null && i < 15 && mounted; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+        }
+        if (id != attempt || !mounted) return;
+        final left = (cinema ? soundFirst(mirrors!, soundOrder(details?['country'] as String?, anime: false).first) : mirrors!).where((m) => autoMode || _wantQuality == null || m['quality'] == _wantQuality).map((m) => m['magnet'] as String).where((m) => !_failed.contains(m)).take(6);
+        for (final m in left.toList()) {
+          try {
+            h = await _open(m, id);
+            input = m;
+          } catch (e) {
+            firstError ??= e;
+            _failed.add(m);
+          }
+          if (id != attempt || !mounted) return;
+          if (h != null) break;
+        }
+        if (h == null && _dubbed != null) {
+          input = _dubbed;
+          _dubbed = null;
+          _soundSettled = true;
+          h = await _open(input!, id);
+          if (id != attempt || !mounted) return;
+        }
+        if (h == null) {
+          if (firstError != null) throw firstError;
+          return _fail(mirrors!.isEmpty ? 'No releases found for this episode yet.' : "This video isn't available right now. Try again.");
+        }
       }
       magnet = input;
-      setState(() => status = 'Starting the stream');
-      final h = await ask('open_stream', {'anime_id': animeId, 'episode': widget.episode, 'input': input}) as Json;
-      if (id != attempt || !mounted) {
-        unawaited(ask('close_stream', {'stream_id': h['stream_id']}).catchError((_) => null));
-        return;
-      }
       streamId = h['stream_id'] as String;
       streamUrl = h['url'] as String;
       _recoveries = 0;
       resume = (h['resume_s'] as num).toDouble();
+      // Nothing has played yet, so the place shown (and saved) is the one being resumed.
+      if (resume > 5) position.value = Duration(milliseconds: (resume * 1000).round());
       _pollReady();
+      _startFrom(resume > 5 ? Duration(milliseconds: (resume * 1000).round()) : null);
       final startAt = resume > 5 ? Duration(milliseconds: (resume * 1000).round()) : null;
       debugPrint('KITSU open ${h['url']} resume=$resume');
       try {
-        await (player.platform as NativePlayer).setProperty('demuxer-readahead-secs', '1800');
+        final native = player.platform as NativePlayer;
+        await native.setProperty('demuxer-readahead-secs', isTv ? '300' : '1800');
+        // The library gives up after 5 seconds without data. A torrent piece or a slow server often takes longer.
+        await native.setProperty('network-timeout', '60');
+        // What was already watched needs far less room than what comes next.
+        await native.setProperty('demuxer-max-back-bytes', '${(isTv ? 8 : 48) * 1024 * 1024}');
       } catch (_) {}
       await player.open(Media(h['url'] as String, start: startAt), play: true);
       if (id != attempt || !mounted) return;
-      if (!cinema) await saveMirror(widget.anime, widget.episode, input);
-      if (id != attempt || !mounted) return;
+      if (!cinema) await saveMirror(widget.anime, widget.episode, input!);
       if (id != attempt || !mounted) return;
       unawaited(_loadPrefs());
       setState(() => opened = true);
@@ -255,7 +426,51 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
-  void _fail(String message) => setState(() { error = message; opened = false; });
+  void _fail(String message) {
+    setState(() { error = message; opened = false; });
+    _focusError();
+  }
+
+  /// The remote goes to the Try again button. The player itself holds it until then.
+  void _focusError() {
+    if (!isTv) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted && error != null) _errorNode.requestFocus(); });
+  }
+
+  /// Opens one source. Throws when it does not work. Closes it again when the viewer has moved on meanwhile.
+  Future<Json?> _open(String input, int id) async {
+    if (mounted) setState(() => status = 'Starting the stream');
+    final h = await ask('open_stream', {'anime_id': animeId, 'episode': widget.episode, 'input': input}) as Json;
+    if (id == attempt && mounted) return h;
+    unawaited(ask('close_stream', {'stream_id': h['stream_id']}).catchError((_) => null));
+    return null;
+  }
+
+  /// The source opened but never played. On Auto the next one gets its turn, otherwise the viewer is told.
+  void _sourceFailed([String why = 'That source did not play. Trying another']) {
+    final m = magnet;
+    final another = autoMode || (_wantQuality != null && (mirrors?.any((r) => r['quality'] == _wantQuality && r['magnet'] != m && !_failed.contains(r['magnet'])) ?? false));
+    if (another && m != null && _handovers < 5) {
+      _handovers++;
+      _failed.add(m);
+      _say(why);
+      unawaited(_retry());
+      return;
+    }
+    if (_dubbed != null) return _playDubbed();
+    setState(() => error = "This video isn't available right now. Try again.");
+    _focusError();
+  }
+
+  /// No source has the original sound: back to the first one that has English.
+  void _playDubbed() {
+    magnet = _dubbed;
+    _failed.remove(_dubbed);
+    _dubbed = null;
+    _soundSettled = true;
+    _say('The original sound is not available. Playing in English');
+    unawaited(_retry());
+  }
 
   /// While a torrent starts, show how much of the start of the video is ready.
   void _pollReady() {
@@ -302,7 +517,50 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   // ---- Progress, finish, next ----
 
+  /// Where the video should start. Some files ignore the place given when they are opened and start at the beginning.
+  Duration? _startAt;
+
+  int _startTries = 0, _startSteady = 0;
+  DateTime? _startTriedAt;
+
+  void _startFrom(Duration? at) {
+    _startAt = at;
+    _startTries = _startSteady = 0;
+    _startTriedAt = null;
+  }
+
+  /// True while the video is still being brought to the place it should start from.
+  bool _stillStarting(Duration p) {
+    final start = _startAt;
+    if (start == null || p <= Duration.zero) return false;
+    if (_moved || finished) {
+      _startAt = null;
+      return false;
+    }
+    if (p >= start - const Duration(seconds: 15)) {
+      // The player first reports the place it was asked for, even when the file then starts at the beginning.
+      // So the place only counts once the video has played on from it for a few seconds.
+      final step = (p - position.value).inMilliseconds;
+      if (step > 0 && step < 2000) _startSteady += step;
+      if (_startSteady >= 3000) _startAt = null;
+      return false;
+    }
+    final tried = _startTriedAt;
+    if (tried != null && DateTime.now().difference(tried) < const Duration(seconds: 10)) return true;
+    if (_startTries >= 2) {
+      _startAt = null;
+      return false;
+    }
+    _startTries++;
+    _startSteady = 0;
+    _startTriedAt = DateTime.now();
+    debugPrint('KITSU started at $p instead of $start');
+    unawaited(player.seek(start));
+    return true;
+  }
+
   void _onPosition(Duration p) {
+    if (_stillStarting(p)) return;
     // Only steady forward movement counts as watching. A jump from a seek does not.
     final step = (p - position.value).inMilliseconds;
     if (playing && step > 0 && step < 2000) playedMs += step;
@@ -323,6 +581,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void _save() {
     final d = duration.inMilliseconds / 1000;
     if (d <= 0 || leaving && finished) return;
+    // Closed before anything played: keep the place saved last time.
+    if (playedMs == 0 && !_moved) return;
     ask('save_progress', {'anime_id': animeId, 'episode': widget.episode, 'position_s': position.value.inMilliseconds / 1000, 'duration_s': d}).catchError((_) {});
   }
 
@@ -362,12 +622,28 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   /// The stream stopped before the real end (a torrent that has not delivered more yet). Open it again where it was.
   int _recoveries = 0;
+  int _recoveredAt = 0;
   Future<void> _recover() async {
     final url = streamUrl;
-    if (url == null || _recoveries >= 3 || leaving) return;
+    if (url == null || leaving) return;
+    // A minute of steady playback since the last stop means the stream was fine again.
+    if (playedMs - _recoveredAt > 60000) _recoveries = 0;
+    if (_recoveries >= 3) {
+      if (!picture) return _sourceFailed();
+      _save();
+      setState(() => error = 'The stream keeps stopping. Try again to pick up where you were.');
+      _focusError();
+      return;
+    }
     _recoveries++;
+    _recoveredAt = playedMs;
     _say('The stream stopped. Reconnecting');
     final at = position.value;
+    // Opening again starts with the video's own choices, so the viewer's are put back.
+    chose = _audioChose = _qualityChose = false;
+    subKey = 'off';
+    _inside = null;
+    _startFrom(at);
     try {
       await player.open(Media(url, start: at > const Duration(seconds: 2) ? at : null), play: true);
     } catch (_) {}
@@ -442,33 +718,33 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   // ---- Subtitles ----
 
+  /// The ids of the subtitles inside the video, noted before the first outside one is added to the player. The
+  /// player lists that one too, and it would show twice.
+  Set<String>? _inside;
+
   List<_Sub> get embedded => [
         for (final t in player.state.tracks.subtitle)
-          if (t.id != 'auto' && t.id != 'no')
+          if (t.id != 'auto' && t.id != 'no' && (_inside?.contains(t.id) ?? true))
             _Sub(key: 'e:${t.id}', label: _trackName(t.title, t.language, t.id), language: t.language ?? '', track: t),
       ];
 
-  List<_Sub> get allSubs => [...embedded, ...outside];
+  /// The app shows English subtitles only.
+  List<_Sub> get allSubs => onlyIn([...embedded, ...outside], const {'en'}, (s) => s.language, (s) => s.label);
 
   String _trackName(String? title, String? language, String id) {
-    final t = title?.trim();
-    if (t != null && t.isNotEmpty) return t;
-    final l = language?.trim();
-    if (l != null && l.isNotEmpty) {
-      for (final e in _languageNames.entries) {
-        if (l.toLowerCase().startsWith(e.key) || e.value.contains(l.toLowerCase())) return _title(e.value.last);
-      }
-      return l;
-    }
-    return 'Track $id';
+    final t = trackTitle(title);
+    final code = langCode(language);
+    final names = _languageNames[code];
+    final l = names != null ? _title(names.last) : code.toUpperCase();
+    if (t.isEmpty) return l.isEmpty ? 'Track $id' : l;
+    // "SDH" alone does not say which language it is.
+    return l.isEmpty || t.toLowerCase().contains(l.toLowerCase()) ? t : '$l  ·  $t';
   }
 
   String _title(String s) => s[0].toUpperCase() + s.substring(1);
 
   bool _isEnglishAudio(AudioTrack t) {
-    final l = (t.language ?? '').toLowerCase();
-    final n = (t.title ?? '').toLowerCase();
-    return l.startsWith('en') || n.contains('english');
+    return bestInLanguage([t], 'en', (t) => t.language, (t) => t.title) != null;
   }
 
   String get _audioPrefKey => 'audio_pref:${widget.anime['id']}';
@@ -486,25 +762,6 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     } catch (_) {}
   }
 
-  (String, String)? _originLang() {
-    final c = ((details?['country'] as String?) ?? '').toLowerCase();
-    if (c.isEmpty) return null;
-    if (c.contains('korea')) return ('ko', 'korean');
-    if (c.contains('japan')) return ('ja', 'japanese');
-    if (c.contains('china') || c.contains('taiwan') || c.contains('hong kong')) return ('zh', 'chinese');
-    if (c.contains('india')) return ('hi', 'hindi');
-    if (c.contains('spain') || c.contains('mexico') || c.contains('argentina')) return ('es', 'spanish');
-    if (c.contains('france')) return ('fr', 'french');
-    if (c.contains('germany')) return ('de', 'german');
-    if (c.contains('italy')) return ('it', 'italian');
-    if (c.contains('thailand')) return ('th', 'thai');
-    if (c.contains('turkey')) return ('tr', 'turkish');
-    if (c.contains('russia')) return ('ru', 'russian');
-    if (c.contains('brazil') || c.contains('portugal')) return ('pt', 'portuguese');
-    if (c.contains('united states') || c.contains('united kingdom') || c.contains('canada') || c.contains('australia')) return ('en', 'english');
-    return null;
-  }
-
   bool _qualityChose = false;
 
   Future<void> _autoQuality() async {
@@ -518,7 +775,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       String label(VideoTrack t) => (t.h ?? 0) > 0 ? '${t.h}p' : (t.title ?? 'Track ${t.id}');
       final match = tracks.where((t) => label(t) == pref).firstOrNull;
       if (match != null && match.id != player.state.track.video.id) {
-        await player.setVideoTrack(match);
+        await _setQuality(match);
         if (mounted) setState(() {});
       }
     } catch (_) {}
@@ -527,21 +784,17 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   /// Remembered track for this title wins; then match the show's country language; otherwise keep default.
   Future<void> _autoAudio() async {
     if (_audioChose) return;
-    final tracks = player.state.tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList();
+    final tracks = _sounds;
     if (tracks.isEmpty) return;
     _audioChose = true;
-    if (tracks.length < 2) return;
+    if (tracks.length == 1 && !cinema) return;
+    final id = attempt;
     AudioTrack? chosen;
     try {
       final pref = await ask('get_setting', {'key': _audioPrefKey}) as String?;
       if (pref != null && pref.isNotEmpty) {
         if (pref.startsWith('lang:')) {
-          final want = pref.substring(5);
-          final short = want.length >= 2 ? want.substring(0, 2) : want;
-          chosen = tracks.where((t) {
-            final l = (t.language ?? '').trim().toLowerCase();
-            return l == want || (short.isNotEmpty && l.startsWith(short));
-          }).firstOrNull;
+          chosen = bestInLanguage(tracks, langCode(pref.substring(5)), (t) => t.language, (t) => t.title);
         } else if (pref.startsWith('label:')) {
           final want = pref.substring(6);
           chosen = tracks.where((t) => (t.title ?? '').trim().toLowerCase() == want).firstOrNull;
@@ -552,13 +805,27 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       }
     } catch (_) {}
     if (chosen == null) {
-      final origin = _originLang();
-      if (origin != null) {
-        chosen = tracks.where((t) {
-          final l = (t.language ?? '').trim().toLowerCase();
-          final n = (t.title ?? '').trim().toLowerCase();
-          return l.startsWith(origin.$1) || n.contains(origin.$2);
-        }).firstOrNull;
+      // The country comes with the details, which may arrive after the sound tracks.
+      for (var i = 0; cinema && details == null && i < 20 && mounted; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+      if (!mounted || id != attempt) return;
+      final wanted = soundOrder(details?['country'] as String?, anime: !cinema);
+      for (final l in wanted) {
+        chosen ??= bestInLanguage(tracks, l, (t) => t.language, (t) => t.title);
+      }
+      // Dubbed into other languages only: another source most likely has the right sound.
+      final foreign = chosen == null && tracks.every((t) => langCode(t.language).isNotEmpty);
+      final dubbed = dubbedOnly(tracks, details?['country'] as String?, (t) => t.language, (t) => t.title);
+      if (cinema && autoMode && !_soundSettled && magnet != null && (foreign || dubbed)) {
+        if (chosen != null) _dubbed ??= magnet;
+        if (_soundTries < 4 && (mirrors?.any((r) => r['magnet'] != magnet && !_failed.contains(r['magnet']) && (foreign || mayHaveSound(r, wanted.first))) ?? false)) {
+          _soundTries++;
+          _failed.add(magnet!);
+          _say('That source is dubbed. Looking for the original sound');
+          return unawaited(_retry());
+        }
+        if (_dubbed != null && _dubbed != magnet) return _playDubbed();
       }
     }
     // Only switch away from the stream's default audio if we matched a saved choice or the show's country language.
@@ -568,26 +835,32 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     }
   }
 
+  /// Lists the subtitles that are not inside the video: the ones that came with an anime stream or a download,
+  /// and for movies and shows the ones from the subtitle service.
   Future<void> _loadOutside() async {
-    // Movies and TV list their subtitles from the streaming addon, so the file is never scanned.
-    if (!cinema || streamId == null) {
-      if (mounted) setState(() => outsideDone = true);
-      return _autoPick();
-    }
-    try {
-      final list = (await ask('subtitle_tracks', {'stream_id': streamId})) as List<dynamic>;
-      outside = [
-        for (final t in list.cast<Json>())
-          if ((t['id'] as int) >= _firstOutsideId)
+    final sid = streamId;
+    if (sid == null) return;
+    for (var tries = 0; tries < 3; tries++) {
+      var found = const <_Sub>[];
+      try {
+        final list = (await ask('outside_subtitles', {'stream_id': sid})) as List<dynamic>;
+        found = [
+          for (final t in list.cast<Json>())
             _Sub(key: 'o:${t['id']}', label: t['name'] as String, language: t['language'] as String, coreId: t['id'] as int),
-      ];
-    } catch (e) {
-      debugPrint('KITSU outside subtitles failed: $e');
+        ];
+      } catch (e) {
+        debugPrint('KITSU outside subtitles failed: $e');
+      }
+      // Another source was opened meanwhile: it lists its own.
+      if (!mounted || streamId != sid) return;
+      debugPrint('KITSU outside subtitles: ${found.length}');
+      setState(() { outside = found; outsideDone = true; });
+      unawaited(_autoPick());
+      if (found.isNotEmpty || !cinema) return;
+      // The service did not answer, or has none. Ask again a little later.
+      await Future<void>.delayed(const Duration(seconds: 6));
+      if (!mounted || streamId != sid) return;
     }
-    debugPrint('KITSU outside subtitles: ${outside.length}');
-    if (!mounted) return;
-    setState(() => outsideDone = true);
-    _autoPick();
   }
 
   String get _subPrefKey => 'sub_pref:${widget.anime['id']}';
@@ -607,34 +880,25 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   /// Picks the remembered subtitle for this title first; otherwise uses the viewer's language setting.
   Future<void> _autoPick() async {
-    if (chose || !outsideDone) return;
-    final list = allSubs;
-    if (list.isEmpty) return;
+    // A subtitle can only be shown once the video is loaded, and only then are the ones inside it known.
+    if (chose || !outsideDone || !mounted || duration <= Duration.zero) return;
+    if (allSubs.isEmpty) return;
     chose = true;
+    final id = attempt;
     final saved = (await ask('get_setting', {'key': _subPrefKey}).catchError((_) => null)) as String?;
-    if (saved == 'off') {
-      if (mounted) await _chooseSub(null);
-      return;
-    }
-    _Sub? bySaved;
+    if (!mounted || id != attempt) return;
+    if (saved == 'off') return _chooseSub(null);
+    final list = allSubs;
+    _Sub? inLanguage(String l) => bestInLanguage(list, l, (s) => s.language, (s) => s.label);
+    _Sub? pick;
     if (saved != null && saved.startsWith('label:')) {
       final want = saved.substring(6);
-      bySaved = list.where((s) => s.label.trim().toLowerCase() == want).firstOrNull;
+      pick = list.where((s) => s.label.trim().toLowerCase() == want).firstOrNull ?? inLanguage(langCode(want));
     } else if (saved != null && saved.startsWith('lang:')) {
-      final want = saved.substring(5);
-      final short = want.length >= 2 ? want.substring(0, 2) : want;
-      bySaved = list.where((s) => s.language.trim().toLowerCase().startsWith(short)).firstOrNull;
+      pick = inLanguage(langCode(saved.substring(5)));
     }
-    final wanted = ((await ask('get_setting', {'key': 'subtitle_language'}).catchError((_) => null)) as String?)?.toLowerCase() ?? 'en';
-    final names = _languageNames[wanted.length >= 2 ? wanted.substring(0, 2) : wanted] ?? [wanted];
-    bool match(_Sub s) {
-      final l = s.language.toLowerCase();
-      final n = s.label.toLowerCase();
-      return l.startsWith(wanted) || names.contains(l) || names.any((x) => n.contains(x));
-    }
-
-    final pick = bySaved ?? list.where(match).firstOrNull ?? list.first;
-    if (mounted) await _chooseSub(pick);
+    pick ??= inLanguage('en') ?? list.where((s) => trackRank(s.label) < 2).firstOrNull ?? list.first;
+    await _chooseSub(pick);
   }
 
   Future<void> _chooseSub(_Sub? s, {bool remember = false}) async {
@@ -656,7 +920,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         try {
           final page = (await ask('subtitle_cues', {'stream_id': sid, 'track': id, 'from': 0})) as Json;
           if (!mounted || streamId != sid) return;
-          t = SubtitleTrack.data(_srt((page['cues'] as List<dynamic>).cast<Json>()), title: s.label, language: s.language);
+          final cues = (page['cues'] as List<dynamic>).cast<Json>();
+          if (cues.isEmpty) return _say('Could not load subtitles');
+          t = SubtitleTrack.data(_srt(cues), title: s.label, language: s.language);
           loadedCues[id] = t;
         } catch (_) {
           _say('Could not load subtitles');
@@ -664,6 +930,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         }
       }
       if (!mounted || streamId != sid) return;
+      _inside ??= {for (final t in player.state.tracks.subtitle) t.id};
       await player.setSubtitleTrack(t);
     }
     if (mounted) setState(() => subKey = s.key);
@@ -700,7 +967,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
 
   void _armHide() {
     hideTimer?.cancel();
-    if (playing) hideTimer = Timer(_hideAfter, () => mounted && !seeking ? setState(() => controls = false) : null);
+    if (playing) hideTimer = Timer(_hideAfter, () => mounted && !seeking ? _hideControls() : null);
   }
 
   void _lock(bool on) {
@@ -726,14 +993,90 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   void _jump(int seconds) {
+    _moved = true;
     final to = position.value + Duration(seconds: seconds);
     player.seek(to < Duration.zero ? Duration.zero : (to > duration ? duration : to));
     _say(seconds > 0 ? 'Forward $seconds seconds' : 'Back ${-seconds} seconds', const Duration(milliseconds: 800));
   }
 
+  // ---- Remote control ----
+
+  /// Holds the remote while the controls are hidden.
+  final _screenNode = FocusNode(debugLabel: 'player');
+  final _barNode = FocusNode(debugLabel: 'seek bar');
+  final _errorNode = FocusNode(debugLabel: 'try again');
+  Timer? _scrubTimer;
+  int _scrubSteps = 0;
+
+  void _showControls() {
+    if (!controls) setState(() => controls = true);
+    _armHide();
+    if (!isTv) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && controls && _screenNode.hasPrimaryFocus) _barNode.requestFocus();
+    });
+  }
+
+  void _hideControls() {
+    setState(() => controls = false);
+    hideTimer?.cancel();
+    // A menu that is open over the player keeps the remote.
+    if (isTv && (ModalRoute.of(context)?.isCurrent ?? false)) _screenNode.requestFocus();
+  }
+
+  /// Moves the place in the video with the remote. Holding the button goes faster, and the video jumps once
+  /// when the button is let go, not on every step.
+  void _scrub(int direction) {
+    if (duration <= Duration.zero) return;
+    seeking = true;
+    _moved = true;
+    _showControls();
+    hideTimer?.cancel();
+    _scrubSteps++;
+    final step = _scrubSteps > 30 ? 60 : _scrubSteps > 12 ? 30 : 10;
+    final to = position.value + Duration(seconds: step * direction);
+    position.value = to < Duration.zero ? Duration.zero : (to > duration ? duration : to);
+    _scrubTimer?.cancel();
+    _scrubTimer = Timer(const Duration(milliseconds: 450), () {
+      _scrubSteps = 0;
+      if (!mounted) return;
+      player.seek(position.value).whenComplete(() => seeking = false);
+      _armHide();
+    });
+  }
+
   void _leave() {
     _save();
     Navigator.of(context).maybePop();
+  }
+
+  /// The Try again button: a fresh start, with every source allowed again.
+  void _tryAgain() {
+    if (isTv) _screenNode.requestFocus();
+    _handovers = _soundTries = 0;
+    _dubbed = null;
+    _soundSettled = false;
+    // The one that just failed goes last: it is only used again when there is nothing else.
+    final others = mirrors?.any((m) => !_failed.contains(m['magnet'])) ?? true;
+    if (!others) _failed.clear();
+    unawaited(_retry());
+  }
+
+  /// Before another source opens: its tracks are different ones, so nothing chosen for the old one may stay.
+  Future<void> _forgetTracks() async {
+    outside = [];
+    outsideDone = false;
+    chose = false;
+    subKey = 'off';
+    loadedCues.clear();
+    _inside = null;
+    _qualityChose = false;
+    await player.stop();
+    try {
+      final native = player.platform as NativePlayer;
+      await native.setProperty('vid', 'auto');
+      await native.setProperty('aid', 'auto');
+    } catch (_) {}
   }
 
   Future<void> _retry() async {
@@ -753,7 +1096,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _autoSkipped.clear();
     skipNow.value = null;
     ready = null;
-    await player.stop();
+    await _forgetTracks();
     unawaited(_start());
   }
 
@@ -774,6 +1117,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (sid != null) unawaited(ask('close_stream', {'stream_id': sid}).catchError((_) => null));
     streamId = null;
     magnet = release['magnet'] as String;
+    _failed.remove(magnet);
+    _handovers = 0;
     attempt++;
     readyTimer?.cancel();
     skipTimer?.cancel();
@@ -787,11 +1132,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _autoSkipped.clear();
     skipNow.value = null;
     ready = null;
-    outside = [];
-    outsideDone = false;
-    chose = false;
-    loadedCues.clear();
-    await player.stop();
+    await _forgetTracks();
     unawaited(_start());
   }
 
@@ -825,6 +1166,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   }
 
   Widget _option(String label, bool selected, VoidCallback onTap, {String? note}) => Tappable(
+        autofocus: selected,
         onTap: onTap,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
@@ -862,17 +1204,47 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           _option('Off', subKey == 'off', () async { await _chooseSub(null, remember: true); if (context.mounted) set(() {}); }),
           for (final s in list) _option(s.label, subKey == s.key, () async { await _chooseSub(s, remember: true); if (context.mounted) set(() {}); }),
-          if (list.isEmpty) Padding(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12), child: Text(outsideDone ? 'This video has no subtitles.' : 'Looking for subtitles', style: const TextStyle(color: muted))),
+          if (list.isEmpty) Padding(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12), child: Text(outsideDone ? 'This video has no English subtitles.' : 'Looking for subtitles', style: const TextStyle(color: muted))),
           const Divider(color: divider, height: 24),
           _choice('Size', const [('small', 'Small'), ('medium', 'Medium'), ('large', 'Large')], subSize, (v) async { await _setPref('subSize', v); if (context.mounted) set(() {}); }),
           _choice('Style', const [('outline', 'Outline'), ('box', 'Box')], subStyle, (v) async { await _setPref('subStyle', v); if (context.mounted) set(() {}); }),
         ]);
       });
 
-  void _audioSheet() => _sheet('Sound', (context, set) {
-        final tracks = player.state.tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList()
+  /// The sound tracks there are to choose from. A stream with several qualities carries the same sound once per
+  /// quality, without names. Those are copies, not a choice, and picking one would load a second quality for nothing.
+  List<AudioTrack> get _sounds {
+    final all = player.state.tracks.audio.where((t) => t.id != 'auto' && t.id != 'no').toList();
+    final qualities = player.state.tracks.video.where((t) => t.id != 'auto' && t.id != 'no').length;
+    final unnamed = all.every((t) => (t.title ?? '').trim().isEmpty && (t.language ?? '').trim().isEmpty);
+    if (all.length > 1 && all.length == qualities && unnamed) return const [];
+    // English and the language the title was made in. A video with neither shows what it has.
+    final english = onlyIn(all, {'en', ...soundOrder(details?['country'] as String?, anime: !cinema)}, (t) => t.language, (t) => t.title);
+    return english.isEmpty ? all : english;
+  }
+
+  /// Changes the quality. When every quality carries its own copy of the sound, that copy comes along, because
+  /// otherwise the old quality would keep downloading just for its sound.
+  Future<void> _setQuality(VideoTrack t) async {
+    final sounds = player.state.tracks.audio.where((a) => a.id != 'auto' && a.id != 'no').toList();
+    final at = player.state.tracks.video.where((v) => v.id != 'auto' && v.id != 'no').toList().indexWhere((v) => v.id == t.id);
+    final copies = sounds.length > 1 && _sounds.isEmpty;
+    await player.setVideoTrack(t);
+    if (copies) await player.setAudioTrack(at < 0 ? AudioTrack.auto() : sounds[at]);
+  }
+
+  Future<void> _audioSheet() async {
+    // Until one is picked the player only says "auto", so ask it which track that turned out to be.
+    String? playingId;
+    try {
+      playingId = await (player.platform as NativePlayer).getProperty('aid');
+    } catch (_) {}
+    if (!mounted) return;
+    _sheet('Sound', (context, set) {
+        final tracks = [..._sounds]
           ..sort((a, b) => (_isEnglishAudio(b) ? 1 : 0).compareTo(_isEnglishAudio(a) ? 1 : 0));
-        final current = player.state.track.audio.id;
+        final chosen = player.state.track.audio.id;
+        final current = chosen == 'auto' ? playingId : chosen;
         final subRel = !cinema ? mirrors?.where((r) => ((r['subtitles'] as List<dynamic>?) ?? const []).contains('Sub')).firstOrNull : null;
         final dubRel = !cinema ? mirrors?.where((r) => ((r['subtitles'] as List<dynamic>?) ?? const []).contains('Dub')).firstOrNull : null;
         final curRel = !cinema ? mirrors?.where((r) => r['magnet'] == magnet).firstOrNull : null;
@@ -883,6 +1255,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               final target = v == 'dub' ? dubRel : subRel;
               if (target['magnet'] != magnet) {
                 Navigator.pop(context);
+                _wantQuality = null;
                 _useMirror(target);
               }
             }),
@@ -891,7 +1264,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           for (final t in tracks) _option(_trackName(t.title, t.language, t.id), t.id == current, () async { await player.setAudioTrack(t); await _saveAudioPref(t); if (context.mounted) set(() {}); }),
           if (tracks.isEmpty && (subRel == null || dubRel == null)) const Padding(padding: EdgeInsets.symmetric(horizontal: 20, vertical: 12), child: Text('One sound track.', style: TextStyle(color: muted))),
         ]);
-      });
+    });
+  }
 
   void _speedSheet() => _sheet('Speed', (context, set) => Column(children: [
         for (final s in _speeds) _option(s == 1 ? 'Normal' : '${s}x', speed == s, () async { await player.setRate(s); if (context.mounted) set(() {}); }),
@@ -904,13 +1278,13 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         String label(VideoTrack t) => (t.h ?? 0) > 0 ? '${t.h}p' : (t.title ?? 'Track ${t.id}');
         return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           _option('Auto', current == 'auto', () async {
-            await player.setVideoTrack(VideoTrack.auto());
+            await _setQuality(VideoTrack.auto());
             try { await ask('set_setting', {'key': 'quality_pref', 'value': 'auto'}); } catch (_) {}
             if (context.mounted) set(() {});
           }),
           for (final t in tracks)
             _option(label(t), t.id == current, () async {
-              await player.setVideoTrack(t);
+              await _setQuality(t);
               try { await ask('set_setting', {'key': 'quality_pref', 'value': label(t)}); } catch (_) {}
               if (context.mounted) set(() {});
             }),
@@ -942,13 +1316,21 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           _option('Auto', autoMode, () {
             Navigator.pop(context);
             autoMode = true;
-            final first = all.firstOrNull;
+            _wantQuality = null;
+            final first = all.where((r) => !_failed.contains(r['magnet'])).firstOrNull;
             if (first != null && first['magnet'] != magnet) unawaited(_useMirror(first, manual: false));
           }),
           for (final q in qualities)
             _option(q, !autoMode && current?['quality'] == q, () {
               Navigator.pop(context);
-              unawaited(_useMirror(all.firstWhere((r) => r['quality'] == q)));
+              final same = all.where((r) => r['quality'] == q);
+              _wantQuality = q;
+              // Already playing this quality: keep it instead of loading again.
+              if (current?['quality'] == q) {
+                autoMode = false;
+              } else {
+                unawaited(_useMirror(same.where((r) => !_failed.contains(r['magnet'])).firstOrNull ?? same.first));
+              }
             }),
         ]));
   }
@@ -980,6 +1362,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _save();
+    _scrubTimer?.cancel();
+    _screenNode.dispose();
+    _errorNode.dispose();
+    _barNode.dispose();
     for (final t in [hideTimer, toastTimer, saveTimer, readyTimer, skipTimer]) { t?.cancel(); }
     for (final s in subs) { s.cancel(); }
     final sid = streamId;
@@ -991,8 +1377,10 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (!leaving) {
       WakelockPlus.disable();
       VolumeController.instance.showSystemUI = true;
-      ScreenBrightness.instance.resetApplicationScreenBrightness();
-      SystemChrome.setPreferredOrientations([]);
+      if (!isTv) {
+        ScreenBrightness.instance.resetApplicationScreenBrightness();
+        SystemChrome.setPreferredOrientations([]);
+      }
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     }
     position.dispose();
@@ -1019,17 +1407,70 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     return name == null ? '$title  ·  $label' : '$title  ·  $label  ·  $name';
   }
 
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (event is KeyUpEvent || !opened || error != null && !playing) return KeyEventResult.ignored;
+    final k = event.logicalKey;
+    final first = event is KeyDownEvent;
+    if (k == LogicalKeyboardKey.mediaPlayPause || k == LogicalKeyboardKey.mediaPlay || k == LogicalKeyboardKey.mediaPause) {
+      if (!first) return KeyEventResult.handled;
+      k == LogicalKeyboardKey.mediaPlay ? player.play() : k == LogicalKeyboardKey.mediaPause ? player.pause() : player.playOrPause();
+      _showControls();
+      return KeyEventResult.handled;
+    }
+    if (k == LogicalKeyboardKey.mediaRewind || k == LogicalKeyboardKey.mediaFastForward) {
+      _scrub(k == LogicalKeyboardKey.mediaRewind ? -1 : 1);
+      return KeyEventResult.handled;
+    }
+    if (k == LogicalKeyboardKey.mediaTrackNext && first && nextEpisode != null) {
+      _goTo(nextEpisode!);
+      return KeyEventResult.handled;
+    }
+    if (locked) return KeyEventResult.ignored;
+    // With the controls hidden, or on the seek bar, the arrows and OK drive the video itself.
+    if (!controls || _barNode.hasPrimaryFocus) {
+      if (k == LogicalKeyboardKey.arrowLeft || k == LogicalKeyboardKey.arrowRight) {
+        _scrub(k == LogicalKeyboardKey.arrowLeft ? -1 : 1);
+        return KeyEventResult.handled;
+      }
+      if (isSelectKey(k)) {
+        if (!first) return KeyEventResult.handled;
+        if (!controls && skipNow.value != null) {
+          _skip();
+        } else {
+          player.playOrPause();
+          _showControls();
+        }
+        return KeyEventResult.handled;
+      }
+    }
+    if (!controls && (k == LogicalKeyboardKey.arrowUp || k == LogicalKeyboardKey.arrowDown)) {
+      _showControls();
+      return KeyEventResult.handled;
+    }
+    if (controls) _armHide();
+    return KeyEventResult.ignored;
+  }
+
   @override
   Widget build(BuildContext context) {
     // Like PC: the loader stays until the video is open and its length is known.
     final loading = (!opened || duration == Duration.zero || !picture) && (error == null || playing);
-    return Scaffold(
+    return PopScope(
+      // On a TV, Back closes the controls first and leaves the video second.
+      canPop: !isTv || !controls || loading || error != null || !playing,
+      onPopInvokedWithResult: (didPop, _) { if (!didPop) _hideControls(); },
+      child: Focus(
+      focusNode: _screenNode,
+      autofocus: isTv,
+      onKeyEvent: _onKey,
+      child: Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
         fit: StackFit.expand,
         children: [
           if (opened)
             Video(
+              key: _videoKey,
               controller: video,
               controls: NoVideoControls,
               fit: fitMode == 'cover' ? BoxFit.cover : fitMode == 'fill' ? BoxFit.fill : BoxFit.contain,
@@ -1047,12 +1488,15 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
           if (error != null && !playing) _errorView(),
         ],
       ),
+    ),
+    ),
     );
   }
 
   /// Subtitle text as the viewer chose: three sizes, and an outline or a dark box.
   SubtitleViewConfiguration _subtitleLook() {
-    final size = switch (subSize) { 'small' => 19.0, 'large' => 31.0, _ => 25.0 };
+    // The text shrinks with the screen, and a TV counts as a small one that is watched from far away.
+    final size = switch (subSize) { 'small' => 19.0, 'large' => 31.0, _ => 25.0 } * (isTv ? 1.6 : 1);
     const black = Color(0xFF000000);
     final box = subStyle == 'box';
     return SubtitleViewConfiguration(
@@ -1071,9 +1515,12 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                 Shadow(blurRadius: 4, color: black),
               ],
       ),
-      padding: const EdgeInsets.fromLTRB(48, 0, 48, 36),
+      padding: _subtitlePadding,
     );
   }
+
+  /// Above the seek bar while the controls are showing, near the bottom otherwise.
+  EdgeInsets get _subtitlePadding => EdgeInsets.fromLTRB(48, 0, 48, controls ? (isTv ? 120 : 100) : 36);
 
   Widget _toast(String text) => Container(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
@@ -1095,7 +1542,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
             Text(ready != null ? '${(ready! * 100).round()}% of the start is ready' : heading, style: const TextStyle(color: muted)),
           ]),
         ),
-        Positioned(top: 12, left: 12, child: SafeArea(child: _iconButton(Icons.arrow_back_rounded, _leave))),
+        if (!isTv) Positioned(top: 12, left: 12, child: SafeArea(child: _iconButton(Icons.arrow_back_rounded, _leave))),
       ]);
 
   Widget _errorView() => Stack(fit: StackFit.expand, children: [
@@ -1107,12 +1554,12 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
               Text(error!, textAlign: TextAlign.center, style: const TextStyle(fontSize: 16)),
               const SizedBox(height: 20),
               Row(mainAxisSize: MainAxisSize.min, children: [
-                PrimaryButton(label: 'Try again', icon: Icons.refresh_rounded, onTap: _retry),
+                PrimaryButton(label: 'Try again', icon: Icons.refresh_rounded, focusNode: _errorNode, autofocus: true, onTap: _tryAgain),
               ]),
             ]),
           ),
         ),
-        Positioned(top: 12, left: 12, child: SafeArea(child: _iconButton(Icons.arrow_back_rounded, _leave))),
+        if (!isTv) Positioned(top: 12, left: 12, child: SafeArea(child: _iconButton(Icons.arrow_back_rounded, _leave))),
       ]);
 
   Widget _iconButton(IconData icon, VoidCallback? onTap, {double size = 26}) => Tappable(
@@ -1242,7 +1689,9 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         ),
       );
 
-  Widget _controls() => IgnorePointer(
+  Widget _controls() => ExcludeFocus(
+        excluding: !controls || locked,
+        child: IgnorePointer(
         ignoring: !controls || locked,
         child: AnimatedOpacity(
           opacity: controls && !locked ? 1 : 0,
@@ -1253,7 +1702,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
             SafeArea(
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                child: Column(children: [
+                child: isTv ? _tvControls() : Column(children: [
                   Row(children: [
                     _iconButton(Icons.arrow_back_rounded, _leave),
                     const SizedBox(width: 4),
@@ -1295,6 +1744,64 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
             ),
           ]),
         ),
+      ),
+      );
+
+  /// The controls for a remote: the title, then the seek bar with one row of buttons under it.
+  Widget _tvControls() => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(heading, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w700)),
+        Expanded(
+          child: Center(
+            child: buffering && playing
+                ? const SizedBox(width: 44, height: 44, child: CircularProgressIndicator(strokeWidth: 3, color: Colors.white))
+                : playing
+                    ? null
+                    : const Icon(Icons.pause_rounded, size: 88, color: Colors.white),
+          ),
+        ),
+        Focus(focusNode: _barNode, child: ListenableBuilder(listenable: _barNode, builder: (_, _) => _tvSeekBar(_barNode.hasPrimaryFocus))),
+        const SizedBox(height: 6),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(children: [
+            _labelButton(playing ? Icons.pause_rounded : Icons.play_arrow_rounded, playing ? 'Pause' : 'Play', player.playOrPause),
+            if (nextEpisode != null) _labelButton(Icons.skip_next_rounded, 'Next episode', () => _goTo(nextEpisode!)),
+            if (!isMovie(widget.anime)) _labelButton(Icons.video_library_outlined, 'Episodes', _episodesSheet),
+            _labelButton(Icons.subtitles_outlined, 'Subtitles', _subtitleSheet),
+            _labelButton(Icons.graphic_eq_rounded, 'Audio', _audioSheet),
+            _labelButton(Icons.high_quality_rounded, 'Quality', cinema ? _cinemaQualitySheet : _qualitySheet),
+            _labelButton(Icons.speed_rounded, 'Speed', _speedSheet),
+          ]),
+        ),
+      ]);
+
+  Widget _tvSeekBar(bool focused) => ListenableBuilder(
+        listenable: Listenable.merge([position, buffered]),
+        builder: (context, _) {
+          final total = duration.inMilliseconds;
+          double share(Duration d) => total <= 0 ? 0 : (d.inMilliseconds / total).clamp(0.0, 1.0);
+          const time = TextStyle(fontSize: 15, fontWeight: FontWeight.w600, fontFeatures: [FontFeature.tabularFigures()]);
+          return SizedBox(
+            height: 36,
+            child: Row(children: [
+              SizedBox(width: 72, child: Text(_clock(position.value), style: time)),
+              Expanded(
+                child: LayoutBuilder(builder: (_, box) {
+                  final thick = focused ? 8.0 : 4.0;
+                  Widget bar(double width, Color color) => Container(width: width, height: thick, decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(3)));
+                  final at = box.maxWidth * share(position.value);
+                  return Stack(alignment: Alignment.centerLeft, clipBehavior: Clip.none, children: [
+                    bar(box.maxWidth, const Color(0x40FFFFFF)),
+                    bar(box.maxWidth * share(buffered.value), const Color(0x66FFFFFF)),
+                    bar(at, accent),
+                    if (focused) Positioned(left: at - 10, child: Container(width: 20, height: 20, decoration: const BoxDecoration(color: Colors.white, shape: BoxShape.circle))),
+                  ]);
+                }),
+              ),
+              SizedBox(width: 72, child: Text(_clock(duration), textAlign: TextAlign.right, style: time)),
+            ]),
+          );
+        },
       );
 
   Widget _seekBar() => ValueListenableBuilder<Duration>(
@@ -1322,7 +1829,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                     max: total <= 0 ? 1 : total,
                     value: value,
                     secondaryTrackValue: secValue,
-                    onChangeStart: (_) { seeking = true; hideTimer?.cancel(); },
+                    onChangeStart: (_) { seeking = true; _moved = true; hideTimer?.cancel(); },
                     onChanged: (v) => position.value = Duration(milliseconds: v.round()),
                     onChangeEnd: (v) { seeking = false; player.seek(Duration(milliseconds: v.round())); _armHide(); },
                   ),
@@ -1338,7 +1845,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         valueListenable: skipNow,
         builder: (context, k, _) => Positioned(
           right: 24,
-          bottom: controls ? 110 : 40,
+          bottom: controls ? (isTv ? 130 : 110) : 40,
           child: SafeArea(
             child: AnimatedSwitcher(
               duration: snap,
@@ -1352,7 +1859,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
                         padding: const EdgeInsets.symmetric(horizontal: 18),
                         decoration: BoxDecoration(color: const Color(0xCC000000), borderRadius: BorderRadius.circular(10), border: Border.all(color: Colors.white70)),
                         child: Row(mainAxisSize: MainAxisSize.min, children: [
-                          Text(k == 'intro' ? 'Skip intro' : 'Skip outro', style: const TextStyle(fontWeight: FontWeight.w600)),
+                          Text('${k == 'intro' ? 'Skip intro' : 'Skip outro'}${isTv && !controls ? ' (OK)' : ''}', style: const TextStyle(fontWeight: FontWeight.w600)),
                           const SizedBox(width: 6),
                           const Icon(Icons.skip_next_rounded, size: 20),
                         ]),

@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../core.dart';
 import '../theme.dart';
+import '../tv.dart';
+import 'ui.dart';
 
 /// Flat placeholder block used while loading. No spinners outside buttons.
 class Block extends StatelessWidget {
@@ -38,7 +40,7 @@ class ErrorView extends StatelessWidget {
               Text(friendly(error), textAlign: TextAlign.center, style: const TextStyle(color: muted, fontSize: 15, height: 1.4)),
               if (onRetry != null) ...[
                 const SizedBox(height: 16),
-                OutlinedButton(
+                if (isTv) PrimaryButton(label: 'Try again', icon: Icons.refresh_rounded, autofocus: !tvMenuFocused, onTap: onRetry) else OutlinedButton(
                   onPressed: onRetry,
                   style: OutlinedButton.styleFrom(
                     foregroundColor: Colors.white,

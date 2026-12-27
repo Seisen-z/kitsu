@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../theme.dart';
+import '../tv.dart';
 import '../widgets/ui.dart';
 
 /// The FAQ, terms and privacy policy. The words are in assets/legal.json, the same file the PC app reads.
@@ -21,6 +22,13 @@ class _InfoScreenState extends State<InfoScreen> {
   late final Future<Map<String, dynamic>> data = rootBundle.loadString('assets/legal.json').then((s) => (jsonDecode(s) as Map<String, dynamic>)[widget.page] as Map<String, dynamic>);
   final keys = <GlobalKey>[];
   String? open;
+  final scroll = ScrollController();
+
+  @override
+  void dispose() {
+    scroll.dispose();
+    super.dispose();
+  }
 
   BoxDecoration get _box => BoxDecoration(color: surface, borderRadius: BorderRadius.circular(14), border: Border.all(color: divider));
 
@@ -30,7 +38,7 @@ class _InfoScreenState extends State<InfoScreen> {
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(4, 8, pagePad, 0),
-              child: Tappable(onTap: () => Navigator.of(context).maybePop(), child: const Padding(padding: EdgeInsets.all(12), child: Icon(Icons.arrow_back_rounded))),
+              child: const BackArrow(),
             ),
             Expanded(
               child: FutureBuilder<Map<String, dynamic>>(
@@ -86,6 +94,7 @@ class _InfoScreenState extends State<InfoScreen> {
       decoration: BoxDecoration(border: first ? null : const Border(top: BorderSide(color: divider))),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Tappable(
+          autofocus: first,
           onTap: () => setState(() => open = isOpen ? null : key),
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 16),
@@ -109,7 +118,8 @@ class _InfoScreenState extends State<InfoScreen> {
         ..addAll([for (final _ in sections) GlobalKey()]);
     }
     final note = d['note'] as Map<String, dynamic>;
-    return ListView(
+    return TvTextScroll(controller: scroll, child: ListView(
+      controller: scroll,
       padding: const EdgeInsets.fromLTRB(pagePad, 4, pagePad, 48),
       children: [
         Container(
@@ -139,7 +149,7 @@ class _InfoScreenState extends State<InfoScreen> {
           ]),
         ),
         const SizedBox(height: 14),
-        Container(
+        if (!isTv) Container(
           padding: const EdgeInsets.all(18),
           decoration: _box,
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -154,7 +164,7 @@ class _InfoScreenState extends State<InfoScreen> {
         ),
         for (final (i, s) in sections.indexed) _section(i, s),
       ],
-    );
+    ));
   }
 
   Widget _section(int i, Map<String, dynamic> s) {

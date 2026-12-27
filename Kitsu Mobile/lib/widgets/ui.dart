@@ -1,14 +1,38 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../core.dart';
 import '../theme.dart';
+import '../tv.dart';
 
-/// Wraps anything tappable with the press feedback from DESIGN.md (scale 0.97).
+/// Wraps anything tappable with press feedback (scale 0.97). On a TV it takes the remote's focus and shows it.
 class Tappable extends StatefulWidget {
-  const Tappable({super.key, required this.onTap, required this.child});
+  const Tappable({
+    super.key,
+    required this.onTap,
+    required this.child,
+    this.autofocus = false,
+    this.focusNode,
+    this.focusRadius = 12,
+    this.focusScale = 1,
+    this.onHold,
+    this.onKey,
+  });
 
   final VoidCallback? onTap;
   final Widget child;
+  final bool autofocus;
+  final FocusNode? focusNode;
+  final double focusRadius;
+
+  /// How much it grows while focused, for cards.
+  final double focusScale;
+
+  /// Runs when OK is held down on a remote, or the menu button is pressed.
+  final VoidCallback? onHold;
+
+  /// Sees the remote's buttons first, for items that use left and right themselves.
+  final KeyEventResult Function(KeyEvent event)? onKey;
 
   @override
   State<Tappable> createState() => _TappableState();
@@ -16,21 +40,112 @@ class Tappable extends StatefulWidget {
 
 class _TappableState extends State<Tappable> {
   bool down = false;
+  bool focused = false;
+
+  /// OK went down here and has not been used yet. Only matters when holding does something else.
+  bool _pressed = false;
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    // An item inside this one has the focus.
+    if (!node.hasPrimaryFocus) return KeyEventResult.ignored;
+    final own = widget.onKey?.call(event) ?? KeyEventResult.ignored;
+    if (own != KeyEventResult.ignored) return own;
+    final hold = widget.onHold;
+    if (hold != null && event is KeyDownEvent && event.logicalKey == LogicalKeyboardKey.contextMenu) {
+      hold();
+      return KeyEventResult.handled;
+    }
+    if (!isSelectKey(event.logicalKey)) return KeyEventResult.ignored;
+    if (event is KeyDownEvent) {
+      if (hold == null) {
+        widget.onTap?.call();
+      } else {
+        _pressed = true;
+      }
+    } else if (hold != null && _pressed) {
+      _pressed = false;
+      event is KeyUpEvent ? widget.onTap?.call() : hold();
+    }
+    return KeyEventResult.handled;
+  }
+
+  void _onFocusChange(bool _) {
+    final v = _node?.hasPrimaryFocus ?? false;
+    if (focused == v || !mounted) return;
+    if (!v) _pressed = false;
+    setState(() => focused = v);
+    if (v && isTv) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && focused) revealOnTv(context);
+      });
+    }
+  }
+
+  FocusNode? _own;
+  FocusNode? get _node => widget.focusNode ?? _own;
 
   @override
-  Widget build(BuildContext context) => GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: widget.onTap,
-        onTapDown: (_) => setState(() => down = true),
-        onTapUp: (_) => setState(() => down = false),
-        onTapCancel: () => setState(() => down = false),
-        child: AnimatedScale(
-          scale: down ? 0.97 : 1,
-          duration: const Duration(milliseconds: 120),
-          curve: Curves.easeOut,
+  void initState() {
+    super.initState();
+    if (widget.focusNode == null) _own = FocusNode();
+  }
+
+  @override
+  void dispose() {
+    _own?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = widget.onTap != null;
+    final show = focused && enabled;
+    Widget content = AnimatedScale(
+      scale: down ? 0.97 : (show ? widget.focusScale : 1),
+      duration: const Duration(milliseconds: 120),
+      curve: Curves.easeOut,
+      child: DecoratedBox(
+        position: DecorationPosition.foreground,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(widget.focusRadius),
+          border: show ? Border.all(color: Colors.white, width: 3) : null,
+        ),
+        child: DecoratedBox(
+          decoration: BoxDecoration(color: show ? const Color(0x1FFFFFFF) : null, borderRadius: BorderRadius.circular(widget.focusRadius)),
           child: widget.child,
         ),
-      );
+      ),
+    );
+    // Always in the tree, so an item keeps its place when it becomes usable.
+    content = Focus(
+      focusNode: _node,
+      // Under a dialog or another page it waits its turn, so a page that finishes loading late does not take the
+      // remote away from what is on top.
+      autofocus: widget.autofocus && enabled && isTv && (ModalRoute.isCurrentOf(context) ?? true),
+      canRequestFocus: enabled,
+      onFocusChange: _onFocusChange,
+      onKeyEvent: _onKey,
+      child: content,
+    );
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: widget.onTap,
+      onTapDown: (_) => setState(() => down = true),
+      onTapUp: (_) => setState(() => down = false),
+      onTapCancel: () => setState(() => down = false),
+      child: content,
+    );
+  }
+}
+
+/// The back arrow at the top of a page. A remote has its own Back button, so TVs leave it out.
+class BackArrow extends StatelessWidget {
+  const BackArrow({super.key});
+
+  @override
+  Widget build(BuildContext context) => isTv
+      ? const SizedBox(width: 12, height: 48)
+      : Tappable(onTap: () => Navigator.of(context).maybePop(), child: const Padding(padding: EdgeInsets.all(12), child: Icon(Icons.arrow_back_rounded)));
 }
 
 /// The small copy of a picture that its host offers, or null when there is none (AniList banners, episode stills).
@@ -112,22 +227,31 @@ class _ArtState extends State<Art> {
 
 /// Primary red button, 48 high, radius 12.
 class PrimaryButton extends StatelessWidget {
-  const PrimaryButton({super.key, required this.label, required this.icon, required this.onTap, this.expand = false});
+  const PrimaryButton({super.key, required this.label, required this.icon, required this.onTap, this.expand = false, this.autofocus = false, this.focusNode, this.onKey, this.quiet = false});
 
   final String label;
   final IconData icon;
   final VoidCallback? onTap;
+  final FocusNode? focusNode;
   final bool expand;
+  final bool autofocus;
+  final KeyEventResult Function(KeyEvent event)? onKey;
+
+  /// Grey instead of red, for the second choice beside a red button.
+  final bool quiet;
 
   @override
   Widget build(BuildContext context) => Tappable(
         onTap: onTap,
+        autofocus: autofocus,
+        focusNode: focusNode,
+        onKey: onKey,
         child: Opacity(
           opacity: onTap == null ? 0.4 : 1,
           child: Container(
             height: 48,
             padding: const EdgeInsets.symmetric(horizontal: 20),
-            decoration: BoxDecoration(color: accent, borderRadius: BorderRadius.circular(12)),
+            decoration: BoxDecoration(color: quiet ? const Color(0xFF333333) : accent, borderRadius: BorderRadius.circular(12)),
             child: Row(
               mainAxisSize: expand ? MainAxisSize.max : MainAxisSize.min,
               mainAxisAlignment: MainAxisAlignment.center,

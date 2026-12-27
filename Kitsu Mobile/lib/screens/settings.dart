@@ -6,6 +6,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../alerts.dart';
 import '../core.dart';
 import '../theme.dart';
+import '../tv.dart';
 import '../update_dialog.dart';
 import '../updates.dart';
 import 'info.dart';
@@ -13,19 +14,6 @@ import '../widgets/settings_parts.dart';
 import '../widgets/state.dart';
 import '../widgets/ui.dart';
 
-const _languages = {
-  'en': 'English',
-  'ja': 'Japanese',
-  'es': 'Spanish',
-  'pt': 'Portuguese',
-  'fr': 'French',
-  'de': 'German',
-  'it': 'Italian',
-  'ar': 'Arabic',
-  'ru': 'Russian',
-  'ko': 'Korean',
-  'zh': 'Chinese',
-};
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -53,18 +41,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<List<dynamic>> _load() async {
     final r = await Future.wait([
-      for (final k in ['subtitle_language', 'notify_episodes', 'player_prefs', 'auto_download']) ask('get_setting', {'key': k}),
+      for (final k in ['notify_episodes', 'player_prefs', 'auto_download']) ask('get_setting', {'key': k}),
     ]);
     values
-      ..['subtitle_language'] = r[0] as String?
-      ..['notify_episodes'] = r[1] as String?
-      ..['auto_download'] = r[3] as String?;
+      ..['notify_episodes'] = r[0] as String?
+      ..['auto_download'] = r[2] as String?;
     try {
       final folder = await ask('download_folder');
       if (folder is String) downloadFolder = folder;
     } catch (_) {}
     try {
-      prefs = r[2] == null ? {} : jsonDecode(r[2] as String) as Map<String, dynamic>;
+      prefs = r[1] == null ? {} : jsonDecode(r[1] as String) as Map<String, dynamic>;
     } catch (_) {
       prefs = {};
     }
@@ -95,6 +82,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           Padding(padding: const EdgeInsets.fromLTRB(20, 16, 20, 8), child: Align(alignment: Alignment.centerLeft, child: Text(title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)))),
           for (final e in options.entries)
             ListTile(
+              autofocus: isTv && e.key == current,
               title: Text(e.value, style: TextStyle(fontWeight: FontWeight.w600, color: e.key == current ? accent : Colors.white)),
               trailing: e.key == current ? const Icon(Icons.check_rounded, color: accent) : null,
               onTap: () => Navigator.pop(context, e.key),
@@ -128,42 +116,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   void _say(String text) => showToast(context, text, error: RegExp(r"could not|blocked|can't|went wrong|try again", caseSensitive: false).hasMatch(text));
-
-  Future<void> _set(String key, String value) async {
-    final before = values[key];
-    setState(() => values[key] = value);
-    try {
-      await ask('set_setting', {'key': key, 'value': value});
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => values[key] = before);
-      _say(friendly(e));
-    }
-  }
-
-  Future<void> _pickLanguage() async {
-    final current = values['subtitle_language'] ?? 'en';
-    final code = await showModalBottomSheet<String>(
-      context: context,
-      backgroundColor: surface,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(18))),
-      builder: (_) => SafeArea(
-        child: ListView(
-          shrinkWrap: true,
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          children: [
-            for (final e in _languages.entries)
-              ListTile(
-                title: Text(e.value, style: TextStyle(fontWeight: FontWeight.w600, color: e.key == current ? accent : Colors.white)),
-                trailing: e.key == current ? const Icon(Icons.check_rounded, color: accent) : null,
-                onTap: () => Navigator.pop(context, e.key),
-              ),
-          ],
-        ),
-      ),
-    );
-    if (mounted && code != null) await _set('subtitle_language', code);
-  }
 
   @override
   Widget build(BuildContext context) => SafeArea(
@@ -211,18 +163,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ]),
               SettingsSection(title: 'Subtitles', rows: [
                 SettingRow(
-                  title: 'Language',
-                  hint: 'Chosen when a video has subtitles in this language.',
-                  onTap: _pickLanguage,
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(_languages[values['subtitle_language']] ?? 'English', style: const TextStyle(color: muted)),
-                      const Icon(Icons.chevron_right_rounded, color: muted),
-                    ],
-                  ),
-                ),
-                SettingRow(
                   title: 'Size',
                   onTap: () => _pickPref('subSize', 'Subtitle size', const {'small': 'Small', 'medium': 'Medium', 'large': 'Large'}, 'medium'),
                   trailing: Row(mainAxisSize: MainAxisSize.min, children: [
@@ -247,7 +187,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     on: values['notify_episodes'] == 'on',
                     onChanged: (v) async {
                       if (v && !await allowAlerts()) {
-                        if (mounted) _say('Alerts are blocked. Allow notifications for Kitsu in the phone settings.');
+                        if (mounted) _say('Alerts are blocked. Allow notifications for Kitsu in the $deviceName settings.');
                         return;
                       }
                       if (!mounted) return;
@@ -267,7 +207,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 SettingRow(
                   title: 'Download new episodes',
-                  hint: 'When a new episode comes out for a show you already downloaded, it is saved to your phone right away. Needs episode alerts on.',
+                  hint: 'When a new episode comes out for a show you already downloaded, it is saved to your $deviceName right away. Needs episode alerts on.',
                   trailing: KitsuSwitch(
                     on: values['auto_download'] == 'on',
                     onChanged: (v) async {
@@ -278,14 +218,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 SettingRow(
                   title: 'Download location',
-                  hint: downloadFolder.isEmpty ? 'Saved inside the Kitsu app on your phone' : 'Saved to $downloadFolder. Phones keep downloads inside the app so they stay private.',
+                  hint: downloadFolder.isEmpty ? 'Saved inside the Kitsu app on your $deviceName' : 'Saved to $downloadFolder. Downloads stay inside the app so they are private.',
                 ),
                 SettingRow(
                   title: 'Try it',
                   hint: 'Sends a sample alert now.',
                   trailing: RowButton(label: 'Send', onTap: () async {
                     if (!await allowAlerts()) {
-                      if (mounted) _say('Alerts are blocked. Allow notifications for Kitsu in the phone settings.');
+                      if (mounted) _say('Alerts are blocked. Allow notifications for Kitsu in the $deviceName settings.');
                       return;
                     }
                     await testAlert();

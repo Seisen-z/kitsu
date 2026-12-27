@@ -23,10 +23,13 @@ class EpisodeRow extends StatelessWidget {
     final title = episode['title'] as String?;
     final minutes = episode['duration_min'];
     final note = !aired ? 'Not aired yet' : [if (title != null) label, if (minutes != null) '$minutes min'].join('  ·  ');
-    return Tappable(
+    return Padding(
+      padding: const EdgeInsets.only(right: pagePad),
+      child: Row(children: [
+        Expanded(child: Tappable(
       onTap: aired ? onTap : null,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: pagePad, vertical: 6),
+        padding: const EdgeInsets.fromLTRB(pagePad, 6, 0, 6),
         child: Row(
           children: [
             ClipRRect(
@@ -55,10 +58,12 @@ class EpisodeRow extends StatelessWidget {
                 ],
               ),
             ),
-            if (aired) DownloadButton(anime: anime, episode: number),
           ],
         ),
       ),
+        )),
+        if (aired) DownloadButton(anime: anime, episode: number),
+      ]),
     );
   }
 }

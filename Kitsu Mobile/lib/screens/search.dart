@@ -5,9 +5,11 @@ import 'package:flutter/material.dart';
 import '../core.dart';
 import '../format.dart';
 import '../theme.dart';
+import '../tv.dart';
 import '../widgets/shelf.dart';
 import '../widgets/state.dart';
 import '../widgets/ui.dart';
+import 'tv_search.dart';
 
 const _scopes = ['Anime', 'Movies', 'TV Shows'];
 
@@ -57,7 +59,17 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) => isTv
+      ? TvSearch(
+          text: text.text,
+          scopes: _scopes,
+          scope: scope,
+          results: results,
+          onText: (v) { setState(() => text.text = v); _changed(v); },
+          onScope: (i) { scope = i; _submit(text.text); },
+          onRetry: () => _submit(query),
+        )
+      : Scaffold(
         body: SafeArea(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -65,7 +77,7 @@ class _SearchScreenState extends State<SearchScreen> {
               Padding(
                 padding: const EdgeInsets.fromLTRB(4, 8, pagePad, 0),
                 child: Row(children: [
-                  Tappable(onTap: () => Navigator.of(context).maybePop(), child: const Padding(padding: EdgeInsets.all(12), child: Icon(Icons.arrow_back_rounded))),
+                  const BackArrow(),
                   Expanded(
                     child: Container(
                       height: 48,
@@ -140,7 +152,7 @@ class _SearchScreenState extends State<SearchScreen> {
 
 /// A poster, title and meta line. Opens the details page.
 class TitleRow extends StatelessWidget {
-  const TitleRow({super.key, required this.item, this.note, this.thumb});
+  const TitleRow({super.key, required this.item, this.note, this.thumb, this.autofocus = false});
 
   final Json item;
 
@@ -148,10 +160,14 @@ class TitleRow extends StatelessWidget {
   final String? note;
   final String? thumb;
 
+  /// Takes the remote when the page has nothing chosen yet.
+  final bool autofocus;
+
   @override
   Widget build(BuildContext context) {
     final meta = note ?? metaParts(item).join('  ·  ');
     return Tappable(
+      autofocus: autofocus,
       onTap: () => openDetails(context, item),
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 6),

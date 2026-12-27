@@ -230,7 +230,10 @@ impl Playback {
                 .into_iter()
                 .map(|s| {
                     let url = s.url.strip_prefix("local:").map(str::to_owned).unwrap_or(s.url);
-                    ExternalSub { label: s.label, language: s.language, url, referer: s.referer }
+                    // Some sources tag every subtitle as English, so a name that says otherwise wins.
+                    let named = crate::hls::language_named(&s.label);
+                    let language = if s.language.to_ascii_lowercase().starts_with("en") { named } else { s.language };
+                    ExternalSub { label: s.label, language, url, referer: s.referer }
                 })
                 .collect();
         }
@@ -285,6 +288,14 @@ impl Playback {
         tracks
     }
 
+    /// The subtitles that are not inside the video file: the ones that came with the stream or a saved download,
+    /// or the ones from OpenSubtitles. For players that read the tracks inside the file themselves, so the file is
+    /// not read a second time. The ids work with `subtitle_cues`.
+    pub async fn outside_tracks(&self, stream_id: &str) -> Vec<SubTrack> {
+        let subs = self.subtitle_urls(stream_id, true).await;
+        subs.into_iter().enumerate().map(|(i, s)| SubTrack { id: opensubs::FIRST_ID + i as u64, language: s.language, name: s.label }).collect()
+    }
+
     /// Tells the subtitle scan where the player is, so the lines there are read first.
     pub fn subtitle_focus(&self, stream_id: &str, seconds: f64) {
         if let Some(scan) = self.scan(stream_id) {
@@ -305,7 +316,10 @@ impl Playback {
                 Some(all) => all,
                 None => {
                     let all = Arc::new(crate::hls::fetch_vtt(&sub.url, &sub.referer).await.unwrap_or_default());
-                    self.downloaded.lock().unwrap_or_else(|e| e.into_inner()).insert(sub.url.clone(), all.clone());
+                    // Nothing usually means the download failed, so the next try asks again.
+                    if !all.is_empty() {
+                        self.downloaded.lock().unwrap_or_else(|e| e.into_inner()).insert(sub.url.clone(), all.clone());
+                    }
                     all
                 }
             };
@@ -318,7 +332,9 @@ impl Playback {
             Some(all) => all,
             None => {
                 let all = Arc::new(opensubs::fetch(&listing.url).await.unwrap_or_default());
-                self.downloaded.lock().unwrap_or_else(|e| e.into_inner()).insert(listing.url.clone(), all.clone());
+                if !all.is_empty() {
+                    self.downloaded.lock().unwrap_or_else(|e| e.into_inner()).insert(listing.url.clone(), all.clone());
+                }
                 all
             }
         };
@@ -332,7 +348,9 @@ impl Playback {
         let title = self.titles.lock().unwrap_or_else(|e| e.into_inner()).get(stream_id).cloned();
         let Some((id, number, release)) = title else { return Vec::new() };
         let found = lookup_outside(id, number, release.as_deref()).await;
-        self.listings.lock().unwrap_or_else(|e| e.into_inner()).insert(stream_id.to_string(), found.clone());
+        if !found.is_empty() {
+            self.listings.lock().unwrap_or_else(|e| e.into_inner()).insert(stream_id.to_string(), found.clone());
+        }
         found
     }
 
@@ -615,6 +633,47 @@ mod tests {
         let p = Playback::start(Db::in_memory().unwrap().shared(), std::env::temp_dir().join("kitsu_never_made")).await.unwrap();
         assert_eq!(p.storage_bytes().await, 0);
         assert_eq!(p.clear_storage().await, 0);
+    }
+
+    /// Opens a small mkv the way the player does, as title `id`.
+    async fn open_mkv(p: &Playback, name: &str, id: u32) -> (StreamServer, StreamHandle, PathBuf) {
+        let path = std::env::temp_dir().join(format!("kitsu_{}_{name}.mkv", std::process::id()));
+        std::fs::write(&path, vec![7u8; 5000]).unwrap();
+        let remote = StreamServer::start().await.unwrap();
+        let url = remote.add_file(&path).await.unwrap().url;
+        let h = p.open_stream(id, 1, &url).await.unwrap();
+        (remote, h, path)
+    }
+
+    #[tokio::test]
+    async fn outside_subtitles_are_listed_and_read_without_scanning_the_video() {
+        let p = playback().await;
+        let (_remote, h, path) = open_mkv(&p, "outside", 4).await;
+        assert!(p.outside_tracks(&h.stream_id).await.is_empty());
+
+        let sub = |label: &str, language: &str| crate::hls::HlsSubtitle { label: label.into(), language: language.into(), url: format!("https://x.example/{language}.vtt"), referer: String::new() };
+        p.hls_subs.lock().unwrap().insert(h.stream_id.clone(), vec![sub("English", "en"), sub("Spanish", "es"), sub("Portuguese", "en")]);
+        let tracks = p.outside_tracks(&h.stream_id).await;
+        assert_eq!(tracks.iter().map(|t| (t.id, t.name.as_str(), t.language.as_str())).collect::<Vec<_>>(), [(opensubs::FIRST_ID, "English", "en"), (opensubs::FIRST_ID + 1, "Spanish", "es"), (opensubs::FIRST_ID + 2, "Portuguese", "pt")]);
+
+        let cue = Cue { start: 1.0, end: 2.0, text: "Hola".into(), top: false };
+        p.downloaded.lock().unwrap().insert("https://x.example/es.vtt".into(), Arc::new(vec![cue]));
+        assert_eq!(p.subtitle_cues(&h.stream_id, tracks[1].id, 0).await.cues[0].text, "Hola");
+        assert!(p.scans.lock().unwrap().is_empty(), "the video must not be read a second time");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Asks the real subtitle service: `cargo test live_ -- --ignored`.
+    #[tokio::test]
+    #[ignore = "needs the internet"]
+    async fn live_a_movie_in_an_mkv_gets_subtitles_from_the_service() {
+        let p = playback().await;
+        let (_remote, h, path) = open_mkv(&p, "live", crate::cinema::BASE + 1_160_419).await;
+        let tracks = p.outside_tracks(&h.stream_id).await;
+        let english = tracks.iter().find(|t| t.language == "eng").expect("English subtitles");
+        assert!(p.subtitle_cues(&h.stream_id, english.id, 0).await.cues.len() > 100);
+        println!("{} subtitles", tracks.len());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

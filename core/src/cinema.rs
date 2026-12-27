@@ -96,7 +96,7 @@ impl HttpJson {
             // Top lists redirect to this host, and some phone networks cannot look it up. It sits behind the same
             // Cloudflare addresses as the main catalog host, so those are given directly. The name is still used for TLS.
             .resolve_to_addrs("cinemeta-catalogs.strem.io", &[std::net::SocketAddr::from(([104, 17, 89, 107], 443)), std::net::SocketAddr::from(([104, 17, 88, 107], 443))])
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(8))
             .read_timeout(idle)
             .timeout(total)
             .build()
@@ -113,7 +113,7 @@ impl Default for HttpJson {
 
 impl JsonSource for HttpJson {
     async fn get(&self, url: &str) -> Result<Value> {
-        let res = self.client.get(url).send().await.map_err(|e| CoreError::new(ErrorKind::Network, format!("Could not reach the movie catalog: {}", e.without_url())))?;
+        let res = crate::net::send(self.client.get(url)).await.map_err(|e| CoreError::new(ErrorKind::Network, format!("Could not reach the movie catalog: {}", e.without_url())))?;
         match res.status().as_u16() {
             429 => return Err(CoreError::new(ErrorKind::RateLimited, "The movie catalog is busy. Try again soon")),
             404 => return Err(CoreError::new(ErrorKind::NotFound, "Not found")),

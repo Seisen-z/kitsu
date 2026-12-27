@@ -1,6 +1,6 @@
 import { BlurImg } from "../components/BlurImg";
 import { listen } from "@tauri-apps/api/event";
-import { command, destroy, init, observeProperties, setProperty, type MpvObservableProperty } from "tauri-plugin-libmpv-api";
+import { command, destroy, init, listenEvents, observeProperties, setProperty, type MpvObservableProperty } from "tauri-plugin-libmpv-api";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, toCoreError } from "../api";
 import { Icon } from "../components/Icon";
@@ -74,23 +74,91 @@ interface Props {
 
 const SUB_SCALE: Record<SubSize, number> = { small: 0.75, medium: 1.0, large: 1.3 };
 
+const LANGUAGES: Record<string, string[]> = {
+  en: ["eng", "english"], ja: ["jpn", "japanese"], ko: ["kor", "korean"], zh: ["chi", "zho", "zht", "zhe", "zhc", "chinese"],
+  hi: ["hin", "hindi"], es: ["spa", "spl", "spanish"], fr: ["fre", "fra", "french"], de: ["ger", "deu", "german"],
+  it: ["ita", "italian"], pt: ["por", "pob", "portuguese"], ru: ["rus", "russian"], ar: ["ara", "arabic"], tr: ["tur", "turkish"],
+  th: ["tha", "thai"], vi: ["vie", "vietnamese"], id: ["ind", "indonesian"], ta: ["tam", "tamil"], te: ["tel", "telugu"],
+  pl: ["pol", "polish"], nl: ["dut", "nld", "dutch"], ms: ["may", "msa", "malay"],
+};
+
+/** One short code for a language, however the video writes it: "jpn", "ja-JP" and "Japanese" are all "ja". */
+function langCode(raw?: string | null): string {
+  const l = (raw ?? "").trim().toLowerCase().split(/[-_\s]/)[0];
+  const hit = Object.entries(LANGUAGES).find(([code, names]) => code === l || names.includes(l));
+  return hit ? hit[0] : l === "und" ? "" : l;
+}
+
+/** Full tracks first, then those for the hard of hearing. Signs, songs, forced lines and commentary come last. */
+function trackRank(title?: string): number {
+  const t = (title ?? "").toLowerCase();
+  if (/forced|\bsigns?\b|\bsongs?\b|comment|descri/.test(t)) return 2;
+  return /\bsdh\b|\bcc\b|hearing/.test(t) ? 1 : 0;
+}
+
+/** The best track in a language. Earlier ones win when they are equally good. */
+function bestInLanguage<T extends { lang?: string; title?: string }>(list: T[], language: string): T | undefined {
+  const named = (LANGUAGES[language] ?? []).filter((n) => n.length > 3);
+  const same = list.filter((t) => {
+    const own = langCode(t.lang);
+    return own ? own === language : named.some((n) => (t.title ?? "").toLowerCase().includes(n));
+  });
+  return same.sort((a, b) => trackRank(a.title) - trackRank(b.title))[0];
+}
+
+/** The languages to play a title's sound in, best first. Japanese and Korean titles keep their own sound (with
+ *  English subtitles), and so does all anime. Everything else plays in English when it can. */
+function soundOrder(origin: string | undefined, anime: boolean): string[] {
+  if (anime) return ["ja", "ko", "zh", "en"];
+  return origin === "ja" || origin === "ko" ? [origin, "en"] : origin ? ["en", origin] : ["en"];
+}
+
+/** True when a Japanese or Korean title came with dubbed sound only. Tracks that do not say their language may be
+ *  the original, so they count as it. */
+function dubbedOnly(sounds: { lang?: string; title?: string }[], origin: string | undefined): boolean {
+  if (origin !== "ja" && origin !== "ko" || sounds.length === 0) return false;
+  return sounds.every((t) => langCode(t.lang)) && !bestInLanguage(sounds, origin);
+}
+
+const isKissKH = (label: string) => /kisskh/i.test(label);
+
+/** Whether a release may have sound in this language, going by what its label says. */
+function mayHaveSound(label: string, language: string): boolean {
+  // KissKH sometimes lists a different show under the same name, so it never counts as the better source.
+  if (isKissKH(label)) return false;
+  const sound = /audio:([^·]+)/.exec(label.toLowerCase())?.[1];
+  if (!sound || /multi|dual|original/.test(sound)) return true;
+  return (LANGUAGES[language] ?? []).some((n) => n.length > 3 && sound.includes(n));
+}
+
+/** Releases that may have sound in this language first, KissKH last. */
+function soundFirst<T extends { label: string }>(list: T[], language: string): T[] {
+  const rank = (r: T) => (mayHaveSound(r.label, language) ? 0 : isKissKH(r.label) ? 2 : 1);
+  return [0, 1, 2].flatMap((n) => list.filter((r) => rank(r) === n));
+}
+
+/** Only the tracks in these languages. When there are none, the ones that do not say their language, which may well be it. */
+function onlyIn<T extends { lang?: string; title?: string }>(list: T[], languages: string[]): T[] {
+  const known = list.filter((t) => languages.some((l) => bestInLanguage([t], l)));
+  if (known.length > 0) return known;
+  return list.filter((t) => !langCode(t.lang) && !Object.keys(LANGUAGES).some((l) => bestInLanguage([t], l)));
+}
+
 function langLabel(code?: string, title?: string, id?: number): string {
-  const map: Record<string, string> = {
-    en: "English", eng: "English", ja: "Japanese", jpn: "Japanese", ko: "Korean", kor: "Korean",
-    zh: "Chinese", chi: "Chinese", zho: "Chinese", hi: "Hindi", hin: "Hindi",
-    es: "Spanish", spa: "Spanish", fr: "French", fre: "French", fra: "French",
-    de: "German", ger: "German", deu: "German", it: "Italian", ita: "Italian",
-    pt: "Portuguese", por: "Portuguese", ru: "Russian", rus: "Russian",
-    ar: "Arabic", ara: "Arabic", tr: "Turkish", tur: "Turkish", th: "Thai", tha: "Thai",
-    vi: "Vietnamese", vie: "Vietnamese", id: "Indonesian", ind: "Indonesian",
-  };
-  const c = (code ?? "").trim().toLowerCase();
-  const base = map[c] ?? (title?.trim() || (c && c !== "und" ? c.toUpperCase() : `Track ${id ?? 1}`));
-  return base;
+  const c = langCode(code);
+  const names = LANGUAGES[c];
+  const word = names?.[names.length - 1];
+  const language = word ? word[0].toUpperCase() + word.slice(1) : c.toUpperCase();
+  // A name that is only the web address of whoever made the file says nothing about the track.
+  const t = (title?.trim() ?? "").replace(/^\S+\.(tv|com|net|org|to|me|cc|in|co|xyz|info|lol|ws)$/i, "");
+  if (!t) return language || `Track ${id ?? 1}`;
+  // "SDH" alone does not say which language it is.
+  return !language || t.toLowerCase().includes(language.toLowerCase()) ? t : `${language} · ${t}`;
 }
 
 function originFromCountry(country?: string | null): { code: string; name: string } | null {
-  const c = (country ?? "").toLowerCase();
+  // Of several countries the first one is the main one.
+  const c = (country ?? "").split(",")[0].trim().toLowerCase();
   if (!c) return null;
   if (c.includes("korea")) return { code: "ko", name: "korean" };
   if (c.includes("japan")) return { code: "ja", name: "japanese" };
@@ -104,7 +172,7 @@ function originFromCountry(country?: string | null): { code: string; name: strin
   if (c.includes("turkey")) return { code: "tr", name: "turkish" };
   if (c.includes("russia")) return { code: "ru", name: "russian" };
   if (c.includes("brazil") || c.includes("portugal")) return { code: "pt", name: "portuguese" };
-  if (c.includes("united states") || c.includes("united kingdom") || c.includes("canada") || c.includes("australia")) return { code: "en", name: "english" };
+  if (c.includes("united states") || c === "usa" || c.includes("united kingdom") || c.includes("canada") || c.includes("australia")) return { code: "en", name: "english" };
   return null;
 }
 
@@ -120,12 +188,24 @@ export function Player({ anime, episode, input: given }: Props) {
   const scrubbing = useRef(false);
   const pendingSeek = useRef<number | null>(null);
   const seekingTo = useRef<number | null>(null);
+  const seekedAt = useRef(0);
+  /** Sources that did not play, so the next try picks another one. */
+  const failed = useRef(new Set<string>());
+  const handovers = useRef(0);
+  /** Looking for a source with the original sound of a Japanese or Korean title. `dubbed` is the first one that at
+   *  least has English, `use` is that one once no source turned out to have the original. */
+  const sound = useRef<{ tries: number; dubbed: string | null; use: string | null }>({ tries: 0, dubbed: null, use: null });
+  const releases = useRef<string[]>([]);
+  const reopened = useRef({ count: 0, at: 0 });
   const skipped = useRef({ intro: false, outro: false });
   const advanced = useRef(false);
   const gone = useRef(false);
   const listed = useRef(false);
   const autoAudioDone = useRef(false);
   const autoSubDone = useRef(false);
+  /** Every subtitle for this stream that comes from outside the video has been added (or there is none). */
+  const [outsideDone, setOutsideDone] = useState(false);
+  const currentStream = useRef<string | null>(null);
   const autoQualityDone = useRef(false);
   const externalSubsLoaded = useRef(false);
   const subDelayRef = useRef(0);
@@ -166,11 +246,15 @@ export function Player({ anime, episode, input: given }: Props) {
   const [aniSkip, setSkip] = useState<SkipTimes>({ intro: null, outro: null });
 
   const details = useAsync(() => api.details(anime.id), [anime.id]);
+  const waitingForDetails = details.loading && !details.data;
+  const expectedMinutes = details.data?.episode_list.find((e) => e.number === episode)?.duration_min ?? null;
   const episodeTitle = details.data?.episode_list.find((e) => e.number === episode)?.title ?? null;
   const malId = details.data?.mal_id ?? null;
   const originLang = useMemo(() => originFromCountry(details.data?.country), [details.data?.country]);
   const originLangRef = useRef(originLang);
   originLangRef.current = originLang;
+  const waitingRef = useRef(true);
+  waitingRef.current = details.data == null && details.error == null;
 
   const audioPrefKey = `audio_pref:${anime.id}`;
   const subPrefKey = `sub_pref:${anime.id}`;
@@ -181,8 +265,17 @@ export function Player({ anime, episode, input: given }: Props) {
     toastTimer.current = window.setTimeout(() => setToast(null), ms);
   }, []);
 
-  const audioTracks = useMemo(() => mpvTracks.filter((t) => t.type === "audio"), [mpvTracks]);
-  const subTracks = useMemo(() => mpvTracks.filter((t) => t.type === "sub"), [mpvTracks]);
+  // A stream with several qualities carries the same sound once per quality, without names. Those are copies, not a choice.
+  const audioTracks = useMemo(() => {
+    const all = mpvTracks.filter((t) => t.type === "audio");
+    const qualities = mpvTracks.filter((t) => t.type === "video").length;
+    if (all.length > 1 && all.length === qualities && all.every((t) => !t.lang && !t.title)) return [];
+    // English and the language the title was made in. A video with neither shows what it has.
+    const english = onlyIn(all, ["en", ...soundOrder(originLang?.code, !isCinema(anime))]);
+    return english.length > 0 ? english : all;
+  }, [anime, mpvTracks, originLang]);
+  // The app shows English subtitles only.
+  const subTracks = useMemo(() => onlyIn(mpvTracks.filter((t) => t.type === "sub"), ["en"]), [mpvTracks]);
   const videoTracks = useMemo(() => {
     const seen = new Set<string>();
     return mpvTracks
@@ -226,6 +319,8 @@ export function Player({ anime, episode, input: given }: Props) {
   // Save watch progress periodically and on pause/leave.
   const save = useCallback(() => {
     if (!durationRef.current || !isFinite(durationRef.current)) return;
+    // Nothing has played yet: saving now would wipe the place kept from last time.
+    if (timeRef.current <= 0) return;
     api.saveProgress(anime.id, episode, timeRef.current, durationRef.current).catch(() => {});
   }, [anime.id, episode]);
 
@@ -294,6 +389,7 @@ export function Player({ anime, episode, input: given }: Props) {
     if (!mpvReady.current || !durationRef.current) return;
     const target = Math.max(0, Math.min(durationRef.current, to));
     seekingTo.current = target;
+    seekedAt.current = performance.now();
     timeRef.current = target;
     setTime(target);
     void command("seek", [target, "absolute"]).catch(() => {});
@@ -341,6 +437,50 @@ export function Player({ anime, episode, input: given }: Props) {
       void playEpisode(nextEp);
     }
   }, [anime, episode, nextEp, playEpisode, prefs.autoNext, save, say]);
+
+  // The mpv listeners are set up once per stream, so they reach the newest version through a ref.
+  const finishRef = useRef(finish);
+  finishRef.current = finish;
+
+  /** A length far under the episode's real one means only part of it is known, so its end is not the real end. */
+  const wholeLength = !expectedMinutes || duration >= expectedMinutes * 60 * 0.5;
+  const wholeLengthRef = useRef(wholeLength);
+  wholeLengthRef.current = wholeLength;
+
+  /** The source opened but never played: try the next one, unless this one was picked by hand. */
+  const sourceFailed = useCallback(() => {
+    if (activeInput.current) failed.current.add(activeInput.current);
+    if (handovers.current < 5 && !(isCinema(anime) && input && autoState.manual)) {
+      handovers.current++;
+      say("That source did not play. Trying another", 4000);
+      setAttempt((n) => n + 1);
+    } else if (sound.current.dubbed && !sound.current.use) {
+      sound.current.use = sound.current.dubbed;
+      setAttempt((n) => n + 1);
+    } else {
+      setError({ kind: "NotFound", message: "This video isn't available right now. Try again, or pick another source." });
+    }
+  }, [anime, input, say]);
+
+  /** The video stopped. At the end that finishes the episode. Anywhere else the connection dropped, so it opens again there. */
+  const stopped = useCallback(() => {
+    const total = durationRef.current;
+    if (!total) return sourceFailed();
+    if (timeRef.current >= total - 5 && wholeLengthRef.current) return finishRef.current();
+    save();
+    const r = reopened.current;
+    if (Math.abs(timeRef.current - r.at) > 60) r.count = 0;
+    r.at = timeRef.current;
+    if (r.count >= 3) {
+      setError({ kind: "NotFound", message: "The stream keeps stopping. Try again to pick up where you were." });
+      return;
+    }
+    r.count++;
+    say("The stream stopped. Reconnecting", 4000);
+    setAttempt((n) => n + 1);
+  }, [save, say, sourceFailed]);
+  const stoppedRef = useRef(stopped);
+  stoppedRef.current = stopped;
 
   const applyVolume = useCallback((v: number, b = boost) => {
     setPrefs({ volume: v });
@@ -397,9 +537,14 @@ export function Player({ anime, episode, input: given }: Props) {
     if (!t) {
       setSubsOn(false);
       if (mpvReady.current) void setProperty("sub-visibility", false).catch(() => {});
-      if (remember) void api.setSetting(subPrefKey, "off").catch(() => {});
+      if (remember) {
+        autoSubDone.current = true;
+        void api.setSetting(subPrefKey, "off").catch(() => {});
+      }
       return;
     }
+    // A choice made by hand is not replaced by the automatic one.
+    if (remember) autoSubDone.current = true;
     setSubId(t.id);
     setSubsOn(true);
     if (mpvReady.current) {
@@ -442,12 +587,22 @@ export function Player({ anime, episode, input: given }: Props) {
       .catch(() => say("Could not take a screenshot"));
   }, [say]);
 
+  /** Changes the quality. When every quality carries its own copy of the sound, that copy comes along. */
+  const setQuality = useCallback(async (id: number | "auto") => {
+    const video = mpvTracks.filter((t) => t.type === "video");
+    const sound = mpvTracks.filter((t) => t.type === "audio");
+    await setProperty("vid", String(id)).catch(() => {});
+    if (sound.length < 2 || audioTracks.length > 0) return;
+    const at = video.findIndex((t) => t.id === id);
+    await setProperty("aid", at < 0 ? "auto" : String(sound[at].id)).catch(() => {});
+  }, [audioTracks.length, mpvTracks]);
+
   const pickQuality = useCallback((id: number | "auto", label = "auto") => {
     setVideoId(id);
     void api.setSetting("quality_pref", id === "auto" ? "auto" : label).catch(() => {});
     if (!mpvReady.current) return;
-    void setProperty("vid", String(id)).catch(() => {});
-  }, []);
+    void setQuality(id);
+  }, [setQuality]);
 
   // Open stream through core.
   useEffect(() => {
@@ -460,10 +615,14 @@ export function Player({ anime, episode, input: given }: Props) {
     timeRef.current = 0;
     setBuffered(0);
     setMpvTracks([]);
+    seekingTo.current = null;
     autoAudioDone.current = false;
     autoSubDone.current = false;
     autoQualityDone.current = false;
     externalSubsLoaded.current = false;
+    currentStream.current = null;
+    setOutsideDone(false);
+    setVideoId("auto");
     subDelayRef.current = 0;
     setSubDelay(0);
     activeInput.current = input;
@@ -485,9 +644,10 @@ export function Player({ anime, episode, input: given }: Props) {
           autoState.manual = false;
         }
       }
-      if (input) {
+      const first = sound.current.use ?? (input && !failed.current.has(input) ? input : null);
+      if (first) {
         try {
-          h = await tryOpen(input);
+          h = await tryOpen(first);
         } catch (e) {
           lastErr = e;
         }
@@ -496,8 +656,13 @@ export function Player({ anime, episode, input: given }: Props) {
         const list = await api.releases(anime, episode);
         if (!live) return;
         setMirrorList(list);
-        const ordered = isCinema(anime) ? autoOrder(list).filter((c) => !autoState.failed.has(c.magnet)) : list;
-        const candidates = ordered.filter((c) => !tried.has(c.magnet)).slice(0, isCinema(anime) ? 8 : 6);
+        // The country says which sound to look for. It comes with the details, so give those a moment.
+        for (let i = 0; isCinema(anime) && waitingRef.current && live && i < 15; i++) await new Promise((r) => setTimeout(r, 200));
+        if (!live) return;
+        const wanted = soundOrder(originLangRef.current?.code, false)[0];
+        releases.current = list.filter((c) => mayHaveSound(c.label, wanted)).map((c) => c.magnet);
+        const ordered = isCinema(anime) ? soundFirst(autoOrder(list), wanted).filter((c) => !autoState.failed.has(c.magnet)) : list;
+        const candidates = ordered.filter((c) => !tried.has(c.magnet) && !failed.current.has(c.magnet)).slice(0, isCinema(anime) ? 8 : 6);
         if (candidates.length === 0 && !lastErr) {
           setError({ kind: "NotFound", message: "No stream found for this episode yet" });
           return;
@@ -512,6 +677,10 @@ export function Player({ anime, episode, input: given }: Props) {
           }
         }
       }
+      if (!h && live && sound.current.dubbed && !sound.current.use) {
+        sound.current.use = sound.current.dubbed;
+        h = await tryOpen(sound.current.use).catch((e) => { lastErr = e; return null; });
+      }
       if (!live) {
         if (h) void api.closeStream(h.stream_id);
         return;
@@ -521,7 +690,10 @@ export function Player({ anime, episode, input: given }: Props) {
         return;
       }
       handle.current = h;
+      currentStream.current = h.stream_id;
       timing.current.stream = performance.now();
+      // Shown, and saved, as the place in the video until playback reports its own.
+      timeRef.current = h.resume_s;
       setStream(h);
     })().catch((e) => live && setError(toCoreError(e)));
     if (!isCinema(anime)) api.nextEpisode(episode, anime.episodes).then((n) => live && setNextEp(n), () => {});
@@ -537,6 +709,7 @@ export function Player({ anime, episode, input: given }: Props) {
     if (!stream) return;
     let live = true;
     let unlisten: (() => void) | null = null;
+    let unlistenEvents: (() => void) | null = null;
     mpvReady.current = false;
     (async () => {
       try {
@@ -580,7 +753,8 @@ export function Player({ anime, episode, input: given }: Props) {
               if (typeof data !== "number" || !isFinite(data)) break;
               if (scrubbing.current) break;
               if (seekingTo.current !== null) {
-                if (Math.abs(data - seekingTo.current) < 2) seekingTo.current = null;
+                // A jump can land a little off target. Without a limit the time shown would stay stuck.
+                if (Math.abs(data - seekingTo.current) < 2 || performance.now() - seekedAt.current > 5000) seekingTo.current = null;
                 else break;
               }
               timeRef.current = data;
@@ -635,7 +809,7 @@ export function Player({ anime, episode, input: given }: Props) {
               break;
             }
             case "eof-reached": {
-              if (data === true) finish();
+              if (data === true) stoppedRef.current();
               break;
             }
             case "track-list": {
@@ -651,6 +825,16 @@ export function Player({ anime, episode, input: given }: Props) {
           }
         });
 
+        unlistenEvents = await listenEvents((e) => {
+          if (live && e.event === "end-file" && e.reason === "error") stoppedRef.current();
+        });
+        // Left while the listeners were being set up: the cleanup ran before there was anything to remove.
+        if (!live) {
+          unlisten();
+          unlistenEvents();
+          return;
+        }
+
         const resumeOpt = stream.resume_s > 0 ? `start=${stream.resume_s.toFixed(1)}` : "";
         await command("loadfile", resumeOpt ? [stream.url, "replace", -1, resumeOpt] : [stream.url, "replace"]);
         await setProperty("pause", false);
@@ -664,6 +848,7 @@ export function Player({ anime, episode, input: given }: Props) {
       live = false;
       mpvReady.current = false;
       if (unlisten) unlisten();
+      if (unlistenEvents) unlistenEvents();
       stopMpv();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -678,44 +863,44 @@ export function Player({ anime, episode, input: given }: Props) {
 
   // Load external subtitles via libmpv `sub-add`:
   // - Always load HLS/saved local VTT tracks from the stream itself.
-  // - Only fall back to OpenSubtitles v3 when libmpv found 0 built-in subtitle tracks.
+  // - Movies and shows also get OpenSubtitles v3 when the video has no full English subtitles.
+  const subTracksRef = useRef(subTracks);
+  subTracksRef.current = subTracks;
   useEffect(() => {
     if (!stream || !duration || externalSubsLoaded.current) return;
-    let live = true;
+    const id = stream.stream_id;
+    const mine = () => currentStream.current === id && mpvReady.current;
     const timer = window.setTimeout(async () => {
-      if (!live || externalSubsLoaded.current || !mpvReady.current) return;
+      if (!mine() || externalSubsLoaded.current) return;
       externalSubsLoaded.current = true;
-      const includeFallback = isCinema(anime) && subTracks.length === 0;
-      const extras = await api.subtitleUrls(stream.stream_id, includeFallback).catch(() => []);
-      if (!live || !mpvReady.current || extras.length === 0) return;
-      for (let i = 0; i < extras.length; i++) {
-        const s = extras[i];
+      const inside = bestInLanguage(subTracksRef.current, "en");
+      const includeFallback = isCinema(anime) && (!inside || trackRank(inside.title) === 2);
+      const found = await api.subtitleUrls(id, includeFallback).catch(() => []);
+      if (!mine()) return;
+      // Adding one downloads it, so only the English ones are added.
+      for (const s of onlyIn(found.map((f) => ({ ...f, lang: f.language, title: f.label })), ["en"])) {
+        if (!mine()) return;
         try {
-          if (s.referer) {
-            await setProperty("http-header-fields", `Referer: ${s.referer}`).catch(() => {});
-          }
-          await command("sub-add", [s.url, i === 0 && subTracks.length === 0 ? "select" : "auto", s.label, s.language]);
+          if (s.referer) await setProperty("http-header-fields", `Referer: ${s.referer}`).catch(() => {});
+          await command("sub-add", [s.url, "auto", s.label, s.language]);
         } catch { /* skip unreadable subtitle URL */ }
+        if (s.referer && mine()) await setProperty("http-header-fields", "").catch(() => {});
       }
-      if (extras.some((s) => s.referer)) {
-        await setProperty("http-header-fields", "").catch(() => {});
-      }
+      // The player reports the new tracks a moment after they are added.
+      window.setTimeout(() => { if (mine()) setOutsideDone(true); }, 300);
     }, 800);
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [anime, duration, stream, subTracks.length]);
+    return () => clearTimeout(timer);
+  }, [anime, duration, stream]);
 
   // Auto-select remembered audio track (or show's country language).
   useEffect(() => {
-    if (autoAudioDone.current || audioTracks.length < 2) return;
+    // The show's country decides the language when nothing was saved, so wait for the details.
+    if (autoAudioDone.current || audioTracks.length === 0 || waitingForDetails) return;
     autoAudioDone.current = true;
     void api.getSetting(audioPrefKey).catch(() => null).then((pref) => {
       let chosen: MpvTrack | undefined;
       if (pref?.startsWith("lang:")) {
-        const want = pref.slice(5);
-        chosen = audioTracks.find((t) => (t.lang ?? "").toLowerCase().startsWith(want.slice(0, 2)));
+        chosen = bestInLanguage(audioTracks, langCode(pref.slice(5)));
       } else if (pref?.startsWith("label:")) {
         const want = pref.slice(6);
         chosen = audioTracks.find((t) => langLabel(t.lang, t.title, t.id).toLowerCase() === want || (t.title ?? "").toLowerCase() === want);
@@ -723,38 +908,57 @@ export function Player({ anime, episode, input: given }: Props) {
         const want = Number(pref.slice(4));
         chosen = audioTracks.find((t) => t.id === want);
       }
-      if (!chosen && originLangRef.current) {
-        const o = originLangRef.current;
-        chosen = audioTracks.find((t) => (t.lang ?? "").toLowerCase().startsWith(o.code) || (t.title ?? "").toLowerCase().includes(o.name));
+      for (const l of soundOrder(originLangRef.current?.code, !isCinema(anime))) chosen ??= bestInLanguage(audioTracks, l);
+      const s = sound.current;
+      const now = activeInput.current;
+      const auto = isCinema(anime) && !(input && autoState.manual) && !s.use;
+      // A sound picked by hand for this title is kept, whatever its language.
+      if (auto && !pref && now && dubbedOnly(audioTracks, originLangRef.current?.code)) {
+        if (chosen) s.dubbed ??= now;
+        const more = releases.current.some((m) => m !== now && !failed.current.has(m) && !autoState.failed.has(m));
+        if (more && s.tries < 4) {
+          s.tries++;
+          failed.current.add(now);
+          say("That source is dubbed. Looking for the original sound", 4000);
+          setAttempt((n) => n + 1);
+          return;
+        }
+        if (s.dubbed && s.dubbed !== now) {
+          s.use = s.dubbed;
+          say("The original sound is not available. Playing in English", 4000);
+          setAttempt((n) => n + 1);
+          return;
+        }
       }
       if (chosen && chosen.id !== audioId) pickAudio(chosen, false);
     });
-  }, [audioId, audioPrefKey, audioTracks, pickAudio]);
+  }, [anime, audioId, audioPrefKey, audioTracks, input, pickAudio, say, waitingForDetails]);
 
-  // Auto-select remembered subtitle track (or global subtitle_language).
+  // Auto-select the remembered subtitle track, or else the English one.
   useEffect(() => {
     if (autoSubDone.current || subTracks.length === 0) return;
-    autoSubDone.current = true;
-    void Promise.all([
-      api.getSetting(subPrefKey).catch(() => null),
-      api.getSetting("subtitle_language").catch(() => null),
-    ]).then(([saved, wantedSetting]) => {
-      if (saved === "off") return pickSub(null, false);
+    let live = true;
+    void api.getSetting(subPrefKey).catch(() => null).then((saved) => {
+      if (!live || autoSubDone.current) return;
+      const done = (t: MpvTrack | null) => {
+        autoSubDone.current = true;
+        pickSub(t, false);
+      };
+      if (saved === "off") return done(null);
       let pick: MpvTrack | undefined;
       if (saved?.startsWith("label:")) {
         const want = saved.slice(6);
-        pick = subTracks.find((t) => langLabel(t.lang, t.title, t.id).toLowerCase() === want);
+        pick = subTracks.find((t) => langLabel(t.lang, t.title, t.id).toLowerCase() === want) ?? bestInLanguage(subTracks, langCode(want));
       } else if (saved?.startsWith("lang:")) {
-        const want = saved.slice(5);
-        pick = subTracks.find((t) => (t.lang ?? "").toLowerCase().startsWith(want.slice(0, 2)));
+        pick = bestInLanguage(subTracks, langCode(saved.slice(5)));
       }
-      if (!pick) {
-        const wanted = wantedSetting?.toLowerCase() || "en";
-        pick = subTracks.find((t) => (t.lang ?? "").toLowerCase().startsWith(wanted.slice(0, 2))) ?? subTracks[0];
-      }
-      if (pick) pickSub(pick, false);
+      pick ??= bestInLanguage(subTracks, "en");
+      if (pick && (trackRank(pick.title) < 2 || outsideDone)) return done(pick);
+      // The right one may still be on its way from outside. Another language is only used when nothing else comes.
+      if (outsideDone) done(pick ?? subTracks.find((t) => trackRank(t.title) < 2) ?? subTracks[0]);
     });
-  }, [pickSub, subPrefKey, subTracks]);
+    return () => { live = false; };
+  }, [outsideDone, pickSub, subPrefKey, subTracks]);
 
   // Auto-select remembered video quality.
   useEffect(() => {
@@ -765,15 +969,15 @@ export function Player({ anime, episode, input: given }: Props) {
       const match = videoTracks.find((t) => ((t["demux-h"] ?? 0) > 0 ? `${t["demux-h"]}p` : `Track ${t.id}`) === pref);
       if (match) {
         setVideoId(match.id);
-        if (mpvReady.current) void setProperty("vid", String(match.id)).catch(() => {});
+        if (mpvReady.current) void setQuality(match.id);
       }
     });
-  }, [videoTracks]);
+  }, [setQuality, videoTracks]);
 
   // Auto skip intro/outro + near-end finish check.
   useEffect(() => {
     if (!duration) return;
-    if (duration > 30 && time >= duration - 0.5) finish();
+    if (duration > 30 && wholeLength && time >= duration - 0.5) finish();
     const { intro, outro } = aniSkip;
     if (prefs.autoSkipIntro && intro && !skipped.current.intro && time >= intro.start && time < intro.end - 1) {
       skipped.current.intro = true;
@@ -785,7 +989,7 @@ export function Player({ anime, episode, input: given }: Props) {
       seekTo(outro.end >= duration - 2 ? duration - 1 : outro.end);
       say("Skipped outro");
     }
-  }, [aniSkip, duration, finish, prefs.autoSkipIntro, prefs.autoSkipOutro, say, seekTo, time]);
+  }, [aniSkip, duration, finish, prefs.autoSkipIntro, prefs.autoSkipOutro, say, seekTo, time, wholeLength]);
 
   // Fetch mirror list in background only when an input URL was already passed (otherwise openStream fetches it).
   useEffect(() => {
@@ -861,7 +1065,7 @@ export function Player({ anime, episode, input: given }: Props) {
         <h2 className="mt-6 font-display text-section font-semibold">{offline ? "You're offline" : "Can't play this right now"}</h2>
         <p role="alert" className="mt-2 max-w-md text-body-l text-text-muted">{error.message}</p>
         <div className="mt-7 flex gap-2.5">
-          <Button onClick={() => setAttempt((n) => n + 1)}>Try again</Button>
+          <Button onClick={() => { failed.current.clear(); handovers.current = 0; sound.current = { tries: 0, dubbed: null, use: null }; reopened.current = { count: 0, at: 0 }; setAttempt((n) => n + 1); }}>Try again</Button>
           <Button variant="secondary" onClick={leave}>Go back</Button>
         </div>
       </div>

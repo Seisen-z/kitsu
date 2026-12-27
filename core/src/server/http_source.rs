@@ -22,7 +22,7 @@ pub enum HttpOpen {
 }
 
 impl HttpSource {
-    /// Asks the server for the first byte to learn the size and to check it supports seeking.
+    /// Asks the server for the first bytes to learn the size and to check it is a video that supports seeking.
     pub async fn new(url: &str) -> Result<Self> {
         match Self::open_or_hls(url).await? {
             HttpOpen::Direct(src) => Ok(src),
@@ -37,14 +37,11 @@ impl HttpSource {
         let url = resolved.as_str();
         let client = reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-            .connect_timeout(std::time::Duration::from_secs(15))
+            .connect_timeout(std::time::Duration::from_secs(8))
             .read_timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|e| CoreError::new(ErrorKind::Network, format!("Could not start HTTP client: {e}")))?;
-        let res = client
-            .get(url)
-            .header(RANGE, "bytes=0-0")
-            .send()
+        let mut res = crate::net::send(client.get(url).header(RANGE, "bytes=0-15"))
             .await
             .map_err(|e| CoreError::new(ErrorKind::Network, format!("Could not reach the link: {e}")))?;
 
@@ -70,6 +67,12 @@ impl HttpSource {
             .and_then(|v| v.to_str().ok())
             .and_then(total_from_content_range)
             .ok_or_else(|| CoreError::new(ErrorKind::Invalid, "This link does not report its size"))?;
+        // Some links hand out an archive or a web page named like a video. The player would spend a long time on it.
+        if let Ok(Some(start)) = res.chunk().await {
+            if not_a_video(&start) {
+                return Err(CoreError::new(ErrorKind::Invalid, "This link is not a video"));
+            }
+        }
 
         let content_type = if sent.starts_with("video/") {
             sent
@@ -91,11 +94,7 @@ impl StreamSource for HttpSource {
 
     fn open(&self, start: u64) -> OpenFuture<'_> {
         Box::pin(async move {
-            let res = self
-                .client
-                .get(&self.url)
-                .header(RANGE, format!("bytes={start}-"))
-                .send()
+            let res = crate::net::send(self.client.get(&self.url).header(RANGE, format!("bytes={start}-")))
                 .await
                 .map_err(io::Error::other)?;
             if res.status() != StatusCode::PARTIAL_CONTENT {
@@ -105,6 +104,13 @@ impl StreamSource for HttpSource {
             Ok(Box::pin(StreamReader::new(stream)) as Reader)
         })
     }
+}
+
+/// True when a file starts like a ZIP, RAR, 7z or gzip archive, or like a web page.
+fn not_a_video(start: &[u8]) -> bool {
+    let archive = [&b"PK\x03\x04"[..], b"Rar!\x1a\x07", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b\x08"];
+    let page = start.trim_ascii_start().to_ascii_lowercase();
+    archive.iter().any(|m| start.starts_with(m)) || page.starts_with(b"<!doctype") || page.starts_with(b"<html")
 }
 
 /// "bytes 0-0/12345" gives 12345. A "*" total gives None.
@@ -150,6 +156,25 @@ mod tests {
         assert_eq!(part.status(), 206);
         assert_eq!(part.bytes().await.unwrap().to_vec(), data()[40_000..40_100]);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn an_archive_named_like_a_video_is_refused() {
+        let path = std::env::temp_dir().join(format!("kitsu_{}_archive.mkv", std::process::id()));
+        std::fs::write(&path, [b"PK\x03\x04".to_vec(), data()].concat()).unwrap();
+        let remote = StreamServer::start().await.unwrap();
+        let url = remote.add_file(&path).await.unwrap().url;
+        assert_eq!(HttpSource::new(&url).await.err().unwrap().kind, ErrorKind::Invalid);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tells_videos_from_archives_and_pages() {
+        assert!(not_a_video(b"\n<!DOCTYPE html>"));
+        assert!(not_a_video(b"Rar!\x1a\x07\x01\x00"));
+        assert!(!not_a_video(&[0x1a, 0x45, 0xdf, 0xa3]));
+        assert!(!not_a_video(b"\x00\x00\x00\x20ftypisom"));
+        assert!(!not_a_video(b""));
     }
 
     #[tokio::test]

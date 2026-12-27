@@ -10,7 +10,9 @@ import '../widgets/shelf.dart';
 import '../widgets/state.dart';
 import '../widgets/synopsis.dart';
 import '../widgets/ui.dart';
+import '../tv.dart';
 import 'credit.dart';
+import 'tv_details.dart';
 
 /// Details for an anime, movie or TV show. Shows what the summary already has
 /// at once, then fills in episodes and related titles when the core answers.
@@ -35,6 +37,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
           builder: (context, s) {
             final d = s.data as Json?;
             final item = {...widget.summary, ...?(d?['summary'] as Json?)};
+            if (isTv) return TvDetails(item: item, details: d, error: s.error, onRetry: () => setState(() { details = _load(); }));
             final episodes = (d?['episode_list'] as List<dynamic>?)?.cast<Json>() ?? const <Json>[];
             return CustomScrollView(
               slivers: [

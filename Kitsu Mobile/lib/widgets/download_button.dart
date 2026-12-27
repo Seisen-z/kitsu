@@ -19,9 +19,12 @@ class DownloadButton extends StatelessWidget {
   /// Draws it in a square, for the movie page.
   final bool boxed;
 
+  /// The same as tapping the button, for places that offer the download another way.
+  Future<void> press(BuildContext context) => _tap(context, downloads.find(anime, episode));
+
   Future<void> _tap(BuildContext context, Json? d) async {
     if (d != null && d['state'] != 'failed') {
-      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const DownloadsScreen()));
+      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const Scaffold(body: DownloadsScreen())));
       return;
     }
     if (downloads.isPending(anime, episode)) return;
@@ -76,6 +79,7 @@ class DownloadButton extends StatelessWidget {
             const Padding(padding: EdgeInsets.fromLTRB(20, 0, 20, 8), child: Text('Higher quality looks sharper and takes more space.', style: TextStyle(color: muted, fontSize: 13))),
             for (final entry in [(0, 'Best available (${heights.first}p)'), for (final h in heights) (h, '${h}p')])
               Tappable(
+                autofocus: entry.$1 == 0,
                 onTap: () => Navigator.of(sheet).pop(entry.$1),
                 child: Padding(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14), child: Text(entry.$2, style: const TextStyle(fontSize: 16))),
               ),
@@ -117,6 +121,7 @@ class DownloadButton extends StatelessWidget {
                           final mirror = list.take(i + 1).where((m) => m['quality'] == r['quality']).length;
                           final codec = r['codec'] as String?;
                           return Tappable(
+                            autofocus: i == 0,
                             onTap: () => Navigator.of(sheet).pop(r['magnet'] as String),
                             child: Padding(
                               padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 13),
@@ -172,6 +177,30 @@ class DownloadButton extends StatelessWidget {
               child: icon,
             ),
           );
+        },
+      );
+}
+
+/// Shows that a video is saved or being saved, without being a button. Nothing when it is neither.
+class DownloadMark extends StatelessWidget {
+  const DownloadMark({super.key, required this.anime, required this.episode});
+
+  final Json anime;
+  final int episode;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: downloads,
+        builder: (context, _) {
+          final d = downloads.find(anime, episode);
+          if (d == null && !downloads.isPending(anime, episode)) return const SizedBox.shrink();
+          final p = (d?['progress'] as num?)?.toDouble() ?? 0;
+          final Widget icon = switch (d?['state']) {
+            'done' => const Icon(Icons.download_done_rounded, size: 18),
+            'failed' => const Icon(Icons.error_outline_rounded, size: 18, color: accent),
+            _ => Padding(padding: const EdgeInsets.all(2), child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white, value: p > 0 ? p : null)),
+          };
+          return Container(width: 28, height: 28, padding: const EdgeInsets.all(5), decoration: BoxDecoration(color: const Color(0xCC0E0E0E), borderRadius: BorderRadius.circular(8)), child: icon);
         },
       );
 }

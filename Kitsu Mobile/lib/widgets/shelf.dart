@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../format.dart';
 import '../screens/details.dart';
 import '../theme.dart';
+import '../tv.dart';
 import 'ui.dart';
 
 /// Opens the details page for any anime, movie or show.
@@ -16,7 +17,7 @@ class SectionTitle extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Padding(
-        padding: const EdgeInsets.fromLTRB(pagePad, 28, pagePad, 12),
+        padding: const EdgeInsets.fromLTRB(pagePad, 24, pagePad, 10),
         child: Text(text, style: sectionStyle),
       );
 }
@@ -36,12 +37,14 @@ class Shelf extends StatelessWidget {
       children: [
         SectionTitle(title),
         SizedBox(
-          height: 244,
+          height: isTv ? 268 : 244,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: pagePad),
+            // A focused card grows a little past the row.
+            clipBehavior: isTv ? Clip.none : Clip.hardEdge,
+            padding: EdgeInsets.symmetric(horizontal: isTv ? pagePad - 6 : pagePad, vertical: isTv ? 6 : 0),
             itemCount: items.length,
-            separatorBuilder: (_, _) => const SizedBox(width: 12),
+            separatorBuilder: (_, _) => SizedBox(width: isTv ? 6 : 12),
             itemBuilder: (_, i) => Poster(item: items[i] as Json),
           ),
         ),
@@ -59,9 +62,12 @@ class Poster extends StatelessWidget {
   Widget build(BuildContext context) {
     final sub = [if (item['year'] != null) '${item['year']}', ?scoreText(item)].join('  ');
     return Tappable(
+      focusRadius: 18,
+      focusScale: 1.05,
       onTap: () => openDetails(context, item),
-      child: SizedBox(
-        width: 130,
+      child: Container(
+        width: isTv ? 142 : 130,
+        padding: EdgeInsets.all(isTv ? 6 : 0),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [

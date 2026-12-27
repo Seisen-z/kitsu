@@ -66,7 +66,7 @@ pub(super) async fn serve(State(state): State<ServerState>, Query(q): Query<Hash
             return reply(bytes, &ctype);
         }
     }
-    let Ok(res) = client().get(url).send().await else { return fail(StatusCode::BAD_GATEWAY) };
+    let Ok(res) = crate::net::send(client().get(url)).await else { return fail(StatusCode::BAD_GATEWAY) };
     if !res.status().is_success() {
         return fail(StatusCode::NOT_FOUND);
     }
@@ -81,7 +81,12 @@ pub(super) async fn serve(State(state): State<ServerState>, Query(q): Query<Hash
     if let Some(dir) = &dir {
         if tokio::fs::create_dir_all(dir).await.is_ok() {
             let _ = tokio::fs::write(dir.join(format!("{k}.ct")), &ctype).await;
-            let _ = tokio::fs::write(dir.join(&k), &bytes).await;
+            // Written under another name first, so a second request never reads half a picture.
+            static PART: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let part = dir.join(format!("{k}.{}.part", PART.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+            if tokio::fs::write(&part, &bytes).await.is_err() || tokio::fs::rename(&part, dir.join(&k)).await.is_err() {
+                let _ = tokio::fs::remove_file(&part).await;
+            }
         }
     }
     reply(bytes.to_vec(), &ctype)
