@@ -1,6 +1,7 @@
 import { BlurImg } from "../components/BlurImg";
 import { listen } from "@tauri-apps/api/event";
-import { command, destroy, init, listenEvents, observeProperties, setProperty, type MpvObservableProperty } from "tauri-plugin-libmpv-api";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { command, destroy, getProperty, init, listenEvents, observeProperties, setProperty, type MpvObservableProperty } from "tauri-plugin-libmpv-api";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, toCoreError } from "../api";
 import { Icon } from "../components/Icon";
@@ -179,7 +180,6 @@ function originFromCountry(country?: string | null): { code: string; name: strin
 export function Player({ anime, episode, input: given }: Props) {
   const input = useMemo(() => given || (isCinema(anime) ? "" : savedMirror(anime.id, episode)), [anime, episode, given]);
   const nav = useNav();
-  const root = useRef<HTMLDivElement>(null);
   const handle = useRef<StreamHandle | null>(null);
   const mpvReady = useRef(false);
   const hideTimer = useRef<number>(0);
@@ -234,6 +234,9 @@ export function Player({ anime, episode, input: given }: Props) {
   const [mpvTracks, setMpvTracks] = useState<MpvTrack[]>([]);
   const [videoSize, setVideoSize] = useState({ w: 0, h: 0 });
   const [showControls, setShowControls] = useState(true);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const isFullscreenRef = useRef(false);
+  isFullscreenRef.current = isFullscreen;
   const [locked, setLocked] = useState(false);
   const lockedRef = useRef(false);
   lockedRef.current = locked;
@@ -380,9 +383,30 @@ export function Player({ anime, episode, input: given }: Props) {
     }, HIDE_AFTER_MS);
   }, []);
 
+  const syncPlaying = useCallback((isPlaying: boolean) => {
+    if (playingRef.current === isPlaying) return;
+    playingRef.current = isPlaying;
+    setPlaying(isPlaying);
+    if (isPlaying) wake();
+    else {
+      clearTimeout(hideTimer.current);
+      setShowControls(true);
+      save();
+    }
+  }, [save, wake]);
+  const syncPlayingRef = useRef(syncPlaying);
+  syncPlayingRef.current = syncPlaying;
+
   const toggle = useCallback(() => {
     if (!mpvReady.current) return;
-    void setProperty("pause", playingRef.current).catch(() => {});
+    const nextPaused = playingRef.current;
+    void command("cycle", ["pause"])
+      .catch(() => setProperty("pause", nextPaused))
+      .then(() => getProperty("pause", "flag"))
+      .then((p) => {
+        if (typeof p === "boolean" || typeof p === "number") syncPlayingRef.current(!p);
+      })
+      .catch(() => {});
   }, []);
 
   const seekTo = useCallback((to: number) => {
@@ -399,18 +423,51 @@ export function Player({ anime, episode, input: given }: Props) {
     if (durationRef.current) seekTo(timeRef.current + s);
   }, [seekTo]);
 
-  const fullscreen = useCallback(() => {
-    if (document.fullscreenElement) void document.exitFullscreen();
-    else void root.current?.requestFullscreen();
+  useEffect(() => {
+    const win = getCurrentWindow();
+    let live = true;
+    const sync = () => {
+      void win.isFullscreen().then((f) => {
+        if (!live) return;
+        isFullscreenRef.current = f;
+        setIsFullscreen(f);
+      }, () => {});
+    };
+    sync();
+    const off = win.onResized(sync);
+    return () => {
+      live = false;
+      void off.then((f) => f());
+    };
   }, []);
+
+  // Native window fullscreen keeps the WebView transparent so libmpv remains visible behind it.
+  const setWindowFullscreen = useCallback(async (next: boolean) => {
+    const win = getCurrentWindow();
+    isFullscreenRef.current = next;
+    setIsFullscreen(next);
+    window.dispatchEvent(new CustomEvent("kitsu:fullscreen", { detail: next }));
+    try {
+      await win.setFullscreen(next);
+    } catch {
+      const actual = await win.isFullscreen().catch(() => false);
+      isFullscreenRef.current = actual;
+      setIsFullscreen(actual);
+      window.dispatchEvent(new CustomEvent("kitsu:fullscreen", { detail: actual }));
+    }
+  }, []);
+
+  const fullscreen = useCallback(() => {
+    void setWindowFullscreen(!isFullscreenRef.current);
+  }, [setWindowFullscreen]);
 
   const leave = useCallback(() => {
     gone.current = true;
     save();
-    if (document.fullscreenElement) void document.exitFullscreen();
+    if (isFullscreenRef.current) void setWindowFullscreen(false);
     stopMpv();
     nav.back();
-  }, [nav, save]);
+  }, [nav, save, setWindowFullscreen]);
 
   const playEpisode = useCallback(async (n: number) => {
     save();
@@ -609,6 +666,8 @@ export function Player({ anime, episode, input: given }: Props) {
     let live = true;
     setError(null);
     setStream(null);
+    setPlaying(false);
+    playingRef.current = false;
     setDuration(0);
     durationRef.current = 0;
     setTime(0);
@@ -708,136 +767,143 @@ export function Player({ anime, episode, input: given }: Props) {
   useEffect(() => {
     if (!stream) return;
     let live = true;
-    let unlisten: (() => void) | null = null;
-    let unlistenEvents: (() => void) | null = null;
+    const unlisteners: (() => void)[] = [];
+    const detach = () => {
+      for (const fn of unlisteners.splice(0)) fn();
+    };
     mpvReady.current = false;
     (async () => {
       try {
-        await queued(() => init({
-          initialOptions: {
-            vo: "gpu-next",
-            hwdec: "auto-safe",
-            "keep-open": "yes",
-            "force-window": "yes",
-            "sub-auto": "no",
-            "volume-max": 150,
-            volume: Math.round(Math.max(0, Math.min(1, prefs.volume)) * 100),
-            "sub-scale": SUB_SCALE[prefs.subSize],
-            "sub-border-style": prefs.subStyle === "box" ? "opaque-box" : "outline-and-shadow",
-            cache: "yes",
-            "cache-secs": 60,
-            "demuxer-max-bytes": "150MiB",
-          },
-          observedProperties: OBSERVED_PROPERTIES,
-        }));
-        // Left while starting: the cleanup has already queued the shutdown.
-        if (!live) return;
-        mpvReady.current = true;
-        applyFit(prefs.fit);
-
-        unlisten = await observeProperties(OBSERVED_PROPERTIES, ({ name, data }) => {
+        await queued(async () => {
           if (!live) return;
-          switch (name) {
-            case "pause": {
-              const isPlaying = !data;
-              playingRef.current = isPlaying;
-              setPlaying(isPlaying);
-              if (isPlaying) wake();
-              else {
-                setShowControls(true);
-                save();
+          // Subscribe before init so initial property values (like pause=false) are never missed.
+          unlisteners.push(await observeProperties(OBSERVED_PROPERTIES, ({ name, data }) => {
+            if (!live) return;
+            switch (name) {
+              case "pause": {
+                if (typeof data !== "boolean" && typeof data !== "number") break;
+                syncPlayingRef.current(!data);
+                break;
               }
-              break;
-            }
-            case "time-pos": {
-              if (typeof data !== "number" || !isFinite(data)) break;
-              if (scrubbing.current) break;
-              if (seekingTo.current !== null) {
-                // A jump can land a little off target. Without a limit the time shown would stay stuck.
-                if (Math.abs(data - seekingTo.current) < 2 || performance.now() - seekedAt.current > 5000) seekingTo.current = null;
-                else break;
+              case "time-pos": {
+                if (typeof data !== "number" || !isFinite(data)) break;
+                if (scrubbing.current) break;
+                if (seekingTo.current !== null) {
+                  // A jump can land a little off target. Without a limit the time shown would stay stuck.
+                  if (Math.abs(data - seekingTo.current) < 2 || performance.now() - seekedAt.current > 5000) seekingTo.current = null;
+                  else break;
+                }
+                timeRef.current = data;
+                setTime(data);
+                break;
               }
-              timeRef.current = data;
-              setTime(data);
-              break;
-            }
-            case "duration": {
-              if (typeof data !== "number" || !isFinite(data) || data <= 0) break;
-              if (!durationRef.current) {
-                timing.current.loaded = performance.now();
-                if (activeInput.current && !isCinema(anime)) saveMirror(anime.id, episode, activeInput.current);
+              case "duration": {
+                if (typeof data !== "number" || !isFinite(data) || data <= 0) break;
+                const firstDuration = !durationRef.current;
+                if (firstDuration) {
+                  timing.current.loaded = performance.now();
+                  if (activeInput.current && !isCinema(anime)) saveMirror(anime.id, episode, activeInput.current);
+                }
+                durationRef.current = data;
+                setDuration(data);
+                if (firstDuration && playingRef.current) wake();
+                break;
               }
-              durationRef.current = data;
-              setDuration(data);
-              break;
+              case "demuxer-cache-time": {
+                if (typeof data === "number" && isFinite(data)) setBuffered(data);
+                break;
+              }
+              case "mute": {
+                setMuted(Boolean(data));
+                break;
+              }
+              case "speed": {
+                if (typeof data === "number" && isFinite(data)) setSpeed(data);
+                break;
+              }
+              case "sub-visibility": {
+                setSubsOn(Boolean(data));
+                break;
+              }
+              case "aid": {
+                if (typeof data === "number") setAudioId(data);
+                break;
+              }
+              case "sid": {
+                if (typeof data === "number") setSubId(data);
+                break;
+              }
+              case "vid": {
+                if (typeof data === "number") setVideoId(data);
+                else if (data === "auto") setVideoId("auto");
+                break;
+              }
+              case "video-params/w": {
+                if (typeof data === "number") setVideoSize((p) => ({ ...p, w: data }));
+                break;
+              }
+              case "video-params/h": {
+                if (typeof data === "number") setVideoSize((p) => ({ ...p, h: data }));
+                break;
+              }
+              case "eof-reached": {
+                if (data === true) stoppedRef.current();
+                break;
+              }
+              case "track-list": {
+                if (!Array.isArray(data)) break;
+                const list = (data as MpvTrack[]).filter((t) => t && typeof t.id === "number");
+                setMpvTracks(list);
+                const selAudio = list.find((t) => t.type === "audio" && t.selected);
+                if (selAudio) setAudioId(selAudio.id);
+                const selSub = list.find((t) => t.type === "sub" && t.selected);
+                if (selSub) setSubId(selSub.id);
+                break;
+              }
             }
-            case "demuxer-cache-time": {
-              if (typeof data === "number" && isFinite(data)) setBuffered(data);
-              break;
-            }
-            case "mute": {
-              setMuted(Boolean(data));
-              break;
-            }
-            case "speed": {
-              if (typeof data === "number" && isFinite(data)) setSpeed(data);
-              break;
-            }
-            case "sub-visibility": {
-              setSubsOn(Boolean(data));
-              break;
-            }
-            case "aid": {
-              if (typeof data === "number") setAudioId(data);
-              break;
-            }
-            case "sid": {
-              if (typeof data === "number") setSubId(data);
-              break;
-            }
-            case "vid": {
-              if (typeof data === "number") setVideoId(data);
-              else if (data === "auto") setVideoId("auto");
-              break;
-            }
-            case "video-params/w": {
-              if (typeof data === "number") setVideoSize((p) => ({ ...p, w: data }));
-              break;
-            }
-            case "video-params/h": {
-              if (typeof data === "number") setVideoSize((p) => ({ ...p, h: data }));
-              break;
-            }
-            case "eof-reached": {
-              if (data === true) stoppedRef.current();
-              break;
-            }
-            case "track-list": {
-              if (!Array.isArray(data)) break;
-              const list = (data as MpvTrack[]).filter((t) => t && typeof t.id === "number");
-              setMpvTracks(list);
-              const selAudio = list.find((t) => t.type === "audio" && t.selected);
-              if (selAudio) setAudioId(selAudio.id);
-              const selSub = list.find((t) => t.type === "sub" && t.selected);
-              if (selSub) setSubId(selSub.id);
-              break;
-            }
-          }
-        });
+          }));
 
-        unlistenEvents = await listenEvents((e) => {
-          if (live && e.event === "end-file" && e.reason === "error") stoppedRef.current();
+          unlisteners.push(await listenEvents((e) => {
+            if (live && e.event === "end-file" && e.reason === "error") stoppedRef.current();
+          }));
+
+          if (!live) {
+            detach();
+            return;
+          }
+
+          await init({
+            initialOptions: {
+              vo: "gpu-next",
+              hwdec: "auto-safe",
+              "keep-open": "yes",
+              "force-window": "yes",
+              "sub-auto": "no",
+              "volume-max": 150,
+              volume: Math.round(Math.max(0, Math.min(1, prefs.volume)) * 100),
+              "sub-scale": SUB_SCALE[prefs.subSize],
+              "sub-border-style": prefs.subStyle === "box" ? "opaque-box" : "outline-and-shadow",
+              cache: "yes",
+              "cache-secs": 60,
+              "demuxer-max-bytes": "150MiB",
+            },
+            observedProperties: OBSERVED_PROPERTIES,
+          });
         });
-        // Left while the listeners were being set up: the cleanup ran before there was anything to remove.
+        // Left while starting: the cleanup has already queued the shutdown.
         if (!live) {
-          unlisten();
-          unlistenEvents();
+          detach();
           return;
         }
+        mpvReady.current = true;
+        applyFit(prefs.fit);
 
         const resumeOpt = stream.resume_s > 0 ? `start=${stream.resume_s.toFixed(1)}` : "";
         await command("loadfile", resumeOpt ? [stream.url, "replace", -1, resumeOpt] : [stream.url, "replace"]);
         await setProperty("pause", false);
+        const paused = await getProperty("pause", "flag").catch(() => false);
+        if (!live) return;
+        syncPlayingRef.current(!paused);
       } catch (e) {
         if (live) {
           setError({ kind: "Invalid", message: e instanceof Error ? e.message : "Could not start the video player" });
@@ -847,8 +913,7 @@ export function Player({ anime, episode, input: given }: Props) {
     return () => {
       live = false;
       mpvReady.current = false;
-      if (unlisten) unlisten();
-      if (unlistenEvents) unlistenEvents();
+      detach();
       stopMpv();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1031,7 +1096,7 @@ export function Player({ anime, episode, input: given }: Props) {
         ArrowUp: () => vol(0.05), ArrowDown: () => vol(-0.05), m: toggleMute, f: fullscreen,
         d: () => setStats((s) => !s), s: takeScreenshot,
         z: () => nudgeSubDelay(-0.25), x: () => nudgeSubDelay(0.25),
-        Escape: () => (menu ? setMenu(null) : document.fullscreenElement ? void document.exitFullscreen() : leave()),
+        Escape: () => (menu ? setMenu(null) : isFullscreenRef.current ? void setWindowFullscreen(false) : leave()),
       };
       const run = actions[e.key.length === 1 ? e.key.toLowerCase() : e.key];
       if (run) {
@@ -1042,7 +1107,7 @@ export function Player({ anime, episode, input: given }: Props) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [applyVolume, fullscreen, leave, menu, nudgeSubDelay, prefs.volume, seekBy, takeScreenshot, toggle, toggleMute, wake]);
+  }, [applyVolume, fullscreen, leave, menu, nudgeSubDelay, prefs.volume, seekBy, setWindowFullscreen, takeScreenshot, toggle, toggleMute, wake]);
 
   const targetFromPointer = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!duration) return null;
@@ -1120,7 +1185,6 @@ export function Player({ anime, episode, input: given }: Props) {
 
   return (
     <div
-      ref={root}
       onMouseMove={wake}
       onClick={() => { if (menu) setMenu(null); else toggle(); }}
       className={`relative h-full overflow-hidden bg-transparent ${showControls || menu ? "" : "cursor-none"}`}
@@ -1458,7 +1522,7 @@ export function Player({ anime, episode, input: given }: Props) {
               )}
             </div>
 
-            <ControlButton icon="fullscreen" label="Full screen" onClick={fullscreen} />
+            <ControlButton icon="fullscreen" label={isFullscreen ? "Exit full screen" : "Full screen"} onClick={fullscreen} />
           </div>
         </div>
       </div>

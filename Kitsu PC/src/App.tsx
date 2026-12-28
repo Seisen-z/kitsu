@@ -1,3 +1,5 @@
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useEffect, useState } from "react";
 import { Titlebar } from "./components/Titlebar";
 import { Sidebar } from "./components/Sidebar";
 import { GrainFilter } from "./components/ui";
@@ -46,11 +48,39 @@ function Shell() {
   const { route } = useNav();
   useEpisodeAlerts();
   const player = route.name === "player";
+  const [fullscreen, setFullscreen] = useState(false);
+
+  useEffect(() => {
+    const win = getCurrentWindow();
+    let live = true;
+    const sync = () => {
+      void win.isFullscreen().then((f) => live && setFullscreen(f), () => {});
+    };
+    const onChange = (e: Event) => setFullscreen(Boolean((e as CustomEvent<boolean>).detail));
+    sync();
+    const off = win.onResized(sync);
+    window.addEventListener("kitsu:fullscreen", onChange);
+    return () => {
+      live = false;
+      void off.then((f) => f());
+      window.removeEventListener("kitsu:fullscreen", onChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!player && fullscreen) {
+      setFullscreen(false);
+      void getCurrentWindow().setFullscreen(false).catch(() => {});
+    }
+  }, [player, fullscreen]);
+
   return (
     <div className={`flex h-screen flex-col overflow-hidden text-text ${player ? "bg-transparent" : "bg-bg"}`}>
-      <div className="bg-bg">
-        <Titlebar />
-      </div>
+      {!fullscreen && (
+        <div className="bg-bg">
+          <Titlebar />
+        </div>
+      )}
       <div className="flex min-h-0 flex-1">
         {!player && <Sidebar />}
         {/* Remount on screen change so each one fades in. */}
