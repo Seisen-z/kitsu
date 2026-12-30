@@ -107,11 +107,11 @@ function bestInLanguage<T extends { lang?: string; title?: string }>(list: T[], 
   return same.sort((a, b) => trackRank(a.title) - trackRank(b.title))[0];
 }
 
-/** The languages to play a title's sound in, best first. Japanese and Korean titles keep their own sound (with
- *  English subtitles), and so does all anime. Everything else plays in English when it can. */
+/** The languages to play a title's sound in, best first: Korean for K-dramas, Japanese for Japanese titles/anime,
+ *  and English everywhere else (strictly English, Korean, and Japanese). */
 function soundOrder(origin: string | undefined, anime: boolean): string[] {
-  if (anime) return ["ja", "ko", "zh", "en"];
-  return origin === "ja" || origin === "ko" ? [origin, "en"] : origin ? ["en", origin] : ["en"];
+  if (anime) return ["ja", "ko", "en"];
+  return origin === "ja" || origin === "ko" ? [origin, "en"] : ["en"];
 }
 
 /** True when a Japanese or Korean title came with dubbed sound only. Tracks that do not say their language may be

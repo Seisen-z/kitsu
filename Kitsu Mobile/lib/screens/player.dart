@@ -42,12 +42,12 @@ String langCode(String? raw) {
   return l == 'und' ? '' : l;
 }
 
-/// The languages to play a title's sound in, best first. Japanese and Korean titles keep their own sound (with
-/// English subtitles), and so does all anime. Everything else plays in English when it can.
+/// The languages to play a title's sound in, best first: Korean for K-dramas, Japanese for Japanese titles/anime,
+/// and English everywhere else (strictly English, Korean, and Japanese).
 List<String> soundOrder(String? country, {required bool anime}) {
-  if (anime) return const ['ja', 'ko', 'zh', 'en'];
+  if (anime) return const ['ja', 'ko', 'en'];
   final origin = languageOfCountry(country);
-  return origin == 'ja' || origin == 'ko' ? [origin!, 'en'] : ['en', ?origin];
+  return origin == 'ja' || origin == 'ko' ? [origin!, 'en'] : const ['en'];
 }
 
 /// True when a Japanese or Korean title came with dubbed sound only. Tracks that do not say their language may be

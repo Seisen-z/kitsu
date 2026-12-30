@@ -135,6 +135,13 @@ impl<S: JsonSource> SourceProvider for StremioHttpProvider<S> {
         if anime.format.as_deref() == Some("MOVIE") {
             out = only_this_movie(out, anime);
         }
+        // Keep only English, Korean, Japanese, Multi/Dual, or unlabeled streams (drop foreign-only dubs like [Hindi]).
+        let preferred: Vec<Candidate> = out.iter().filter(|c| !is_other_language_only(&c.label)).cloned().collect();
+        if !preferred.is_empty() {
+            out = preferred;
+        }
+        // Transfer.it links frequently wrap videos in compressed .zip archives, so try other mirrors first.
+        out.sort_by_key(|c| c.label.to_ascii_lowercase().contains("transfer.it"));
         Ok(out)
     }
 }
@@ -278,17 +285,103 @@ fn is_other_episode(file: &str, season: u32, number: u32) -> bool {
 }
 
 /// The lines an addon adds about where a file comes from and the languages it has, such as "Source: KissKH" and
-/// "Audio: English, Hindi". The app picks a source by them.
+/// "Audio: English, Hindi". When the addon writes audio cues in another format (e.g. "English audio", "[Hindi]",
+/// or "Korean.AAC2.0" in `behaviorHints.filename`), they are normalized into `Audio:` so PC, Mobile and TV pick
+/// original Korean/Japanese audio ahead of dubs.
 fn extra_lines(s: &Value) -> String {
     let text = s["description"].as_str().or_else(|| s["title"].as_str()).unwrap_or("");
     let mut out = String::new();
+    let mut has_audio = false;
     for key in ["Source:", "Audio:"] {
         if let Some(line) = text.lines().skip(2).find_map(|l| l.find(key).map(|i| l[i..].trim())) {
+            if key == "Audio:" {
+                has_audio = true;
+            }
             out.push_str(" · ");
             out.push_str(line);
         }
     }
+    if !has_audio {
+        let filename = s["behaviorHints"]["filename"].as_str().unwrap_or("");
+        if let Some(audio) = infer_audio(text, filename) {
+            out.push_str(" · Audio: ");
+            out.push_str(&audio);
+        }
+    }
     out
+}
+
+/// Infers audio languages from Pengu/Stremio descriptions (`English audio`, `[Hindi]`, `MULTI`) and filenames
+/// (`English.AAC2.0-Korean.AAC2.0`). Avoids false positives from movie titles by only matching explicit cues.
+fn infer_audio(text: &str, filename: &str) -> Option<String> {
+    const LANGS: &[&str] = &[
+        "English", "Korean", "Japanese", "Chinese", "Hindi", "Spanish", "French", "German",
+        "Italian", "Portuguese", "Russian", "Thai", "Turkish", "Tamil", "Telugu",
+    ];
+    let mut found: Vec<&'static str> = Vec::new();
+    let add = |list: &mut Vec<&'static str>, v: &'static str| {
+        if !list.contains(&v) {
+            list.push(v);
+        }
+    };
+
+    // 1. Explicit cues in description/title: "<Lang> audio", "[<Lang>]", "• MULTI", "• DUAL", "• ENGLISH |".
+    let lower = text.to_ascii_lowercase();
+    for &lang in LANGS {
+        let l = lang.to_ascii_lowercase();
+        let bracket = format!("[{l}]");
+        let audio_suffix = format!("{l} audio");
+        let pipe = format!("• {l} |");
+        let bar = format!("• {l}┃");
+        if lower.contains(&bracket) || lower.contains(&audio_suffix) || lower.contains(&pipe) || lower.contains(&bar) {
+            add(&mut found, lang);
+        }
+    }
+    if has_token(&lower, "multi") {
+        add(&mut found, "Multi");
+    }
+    if has_token(&lower, "dual") && lower.contains("audio") {
+        add(&mut found, "Dual");
+    }
+
+    // 2. Release filename cues (only the real filename before any `|^|` padding).
+    let file_part = filename.split("|^|").next().unwrap_or("").to_ascii_lowercase();
+    if !file_part.is_empty() {
+        for &lang in LANGS {
+            if has_token(&file_part, &lang.to_ascii_lowercase()) {
+                add(&mut found, lang);
+            }
+        }
+        if has_token(&file_part, "multi") {
+            add(&mut found, "Multi");
+        }
+        if has_token(&file_part, "dual") {
+            add(&mut found, "Dual");
+        }
+    }
+
+    // Keep "Original" only when no explicit dub tag (like "[Hindi]") contradicted it.
+    if found.is_empty() && lower.contains("original audio") {
+        add(&mut found, "Original");
+    }
+
+    (!found.is_empty()).then(|| found.join(", "))
+}
+
+/// True when a stream's `Audio:` tag explicitly lists only languages outside English, Korean and Japanese
+/// (for example `[Hindi]` or `Audio: Spanish`), with no Multi/Dual/English/Korean/Japanese track.
+fn is_other_language_only(label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    let Some(after) = lower.split("audio:").nth(1) else { return false };
+    let audio = after.split('·').next().unwrap_or(after).trim();
+    if audio.is_empty() {
+        return false;
+    }
+    !["english", "korean", "japanese", "multi", "dual", "original"].iter().any(|ok| audio.contains(ok))
+}
+
+fn has_token(haystack: &str, needle: &str) -> bool {
+    haystack.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == needle)
 }
 
 fn parse_stream(s: &Value, index: usize) -> Option<Candidate> {
@@ -489,6 +582,31 @@ mod tests {
         assert_eq!(c.label, "Show (2021) · 1080p · Source: VegaMovies · Audio: English, Hindi");
         let hls = parse_stream(&json!({"url": "https://x.example/a.m3u8", "title": "Auto", "description": "Show\nHLS\nSource: KissKH"}), 0).unwrap();
         assert_eq!(hls.label, "Auto · Source: KissKH");
+    }
+
+    #[test]
+    fn infers_audio_from_description_and_filename_for_kdrama_sources() {
+        let dub = parse_stream(&json!({
+            "url": "https://x.example/a.m3u8",
+            "description": "📡 Doctor X • S01E01\n🎞️ 1080p • HLS • Astra • English audio • ~4.5 Mbps\n🛰️ Source: VidRock"
+        }), 0).unwrap();
+        assert!(dub.label.contains("Audio: English"), "{}", dub.label);
+
+        let dual_mkv = parse_stream(&json!({
+            "url": "https://x.example/a.mkv",
+            "description": "📡 Doctor X (2026) • S01E01\n🎞️ 1080p • MKV • HEVC\n🛰️ Source: 4KHDHub · PixelDrain",
+            "behaviorHints": { "filename": "Doctor.X.S01E01.1080p.NF.WEB-DL.English.AAC2.0-Korean.AAC2.0.mkv|^|pad" }
+        }), 0).unwrap();
+        assert!(dual_mkv.label.contains("Audio: English, Korean"), "{}", dual_mkv.label);
+
+        let hindi_box = parse_stream(&json!({
+            "url": "https://x.example/b.mpd",
+            "description": "📡 When Life Gives You Tangerines [Hindi] • S01E01\n🎞️ 1080p • DASH • Original Audio\n🛰️ Source: MovieBox"
+        }), 0).unwrap();
+        assert!(hindi_box.label.ends_with("Audio: Hindi"), "{}", hindi_box.label);
+        assert!(is_other_language_only(&hindi_box.label));
+        assert!(!is_other_language_only(&dual_mkv.label));
+        assert!(!is_other_language_only(&dub.label));
     }
 
     fn rel(label: &str) -> Candidate {
