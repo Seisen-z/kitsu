@@ -11,14 +11,24 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 const MAX_BYTES: usize = 12 * 1024 * 1024;
+/// Caps simultaneous remote image fetches so pages with many category rows stay responsive on phones and TVs.
+const MAX_CONCURRENT_FETCHES: usize = 12;
+
+fn fetch_slots() -> &'static Semaphore {
+    static SLOTS: OnceLock<Semaphore> = OnceLock::new();
+    SLOTS.get_or_init(|| Semaphore::new(MAX_CONCURRENT_FETCHES))
+}
 
 fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(8)
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(25))
             .build()
@@ -61,6 +71,13 @@ pub(super) async fn serve(State(state): State<ServerState>, Query(q): Query<Hash
     let Some(url) = q.get("u").filter(|u| u.starts_with("http://") || u.starts_with("https://")) else { return fail(StatusCode::BAD_REQUEST) };
     let dir: Option<PathBuf> = state.images.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let k = key(url);
+    if let Some(dir) = &dir {
+        if let Some((bytes, ctype)) = from_disk(dir, &k).await {
+            return reply(bytes, &ctype);
+        }
+    }
+    let Ok(_permit) = fetch_slots().acquire().await else { return fail(StatusCode::SERVICE_UNAVAILABLE) };
+    // Another request for the same picture may have written it while we waited for a slot.
     if let Some(dir) = &dir {
         if let Some((bytes, ctype)) = from_disk(dir, &k).await {
             return reply(bytes, &ctype);

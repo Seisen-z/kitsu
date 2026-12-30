@@ -4,21 +4,22 @@ mod commands;
 mod presence;
 
 use kitsu_core::anilist::{unix_now, HttpTransport};
-use kitsu_core::{AniList, CachedTransport, Cinema, Db, Playback, SharedDb};
+use kitsu_core::{AniList, CachedJsonSource, CachedTransport, Cinema, Db, HttpJson, Playback, SharedDb};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WindowEvent};
 
-/// AniList replies stay fresh for an hour.
+/// AniList and cinema replies stay fresh for an hour.
 const CACHE_TTL_S: i64 = 3600;
+const CACHE_PRUNE_AGE_S: i64 = 7 * 24 * 3600;
 
 pub struct AppState {
     pub db: SharedDb,
     pub anilist: AniList<CachedTransport<HttpTransport>>,
     pub playback: Playback,
-    pub cinema: Cinema,
+    pub cinema: Cinema<CachedJsonSource<HttpJson>>,
     pub presence: Arc<presence::Presence>,
     /// Closing the window hides it to the tray instead of quitting. Mirrors the "close_to_tray" setting.
     pub close_to_tray: AtomicBool,
@@ -53,13 +54,16 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
-            let db = Db::open(&dir.join("kitsu.db"))?.shared();
+            let db = Db::open(&dir.join("kitsu.db"))?;
+            let _ = db.cache_prune(unix_now() - CACHE_PRUNE_AGE_S);
+            let db = db.shared();
             let anilist = AniList::with_transport(CachedTransport::new(HttpTransport::new(), db.clone(), CACHE_TTL_S));
+            let cinema = Cinema::with_cache(db.clone(), CACHE_TTL_S);
             let playback = tauri::async_runtime::block_on(Playback::start(db.clone(), dir.join("downloads")))?;
             let setting = |key: &str| db.lock().ok().and_then(|d| d.setting(key).ok().flatten());
             let close_to_tray = setting("close_to_tray").as_deref() == Some("on");
             let start_minimized = setting("start_minimized").as_deref() == Some("on");
-            app.manage(AppState { db, anilist, playback, cinema: Cinema::new(), presence: Arc::default(), close_to_tray: AtomicBool::new(close_to_tray) });
+            app.manage(AppState { db, anilist, playback, cinema, presence: Arc::default(), close_to_tray: AtomicBool::new(close_to_tray) });
 
             // The tray icon is how a hidden window comes back.
             let open = MenuItem::with_id(app, "open", "Open Kitsu", true, None::<&str>)?;
@@ -108,6 +112,7 @@ pub fn run() {
             commands::search,
             commands::popular,
             commands::home_feed,
+            commands::anime_categories,
             commands::latest_episodes,
             commands::random_anime,
             commands::airing_this_week,

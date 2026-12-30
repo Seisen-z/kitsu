@@ -11,6 +11,7 @@ import '../widgets/state.dart';
 import '../widgets/synopsis.dart';
 import '../widgets/ui.dart';
 import '../tv.dart';
+import 'category.dart';
 import 'credit.dart';
 import 'tv_details.dart';
 
@@ -28,7 +29,12 @@ class DetailsScreen extends StatefulWidget {
 class _DetailsScreenState extends State<DetailsScreen> {
   late Future<dynamic> details = _load();
 
-  Future<dynamic> _load() => ask('anime_details', {'id': widget.summary['id']});
+  Future<dynamic> _load() => askCached('anime_details', {'id': widget.summary['id']});
+
+  void _retry() {
+    forgetCached('anime_details', {'id': widget.summary['id']});
+    setState(() { details = _load(); });
+  }
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -37,7 +43,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
           builder: (context, s) {
             final d = s.data as Json?;
             final item = {...widget.summary, ...?(d?['summary'] as Json?)};
-            if (isTv) return TvDetails(item: item, details: d, error: s.error, onRetry: () => setState(() { details = _load(); }));
+            if (isTv) return TvDetails(item: item, details: d, error: s.error, onRetry: _retry);
             final episodes = (d?['episode_list'] as List<dynamic>?)?.cast<Json>() ?? const <Json>[];
             return CustomScrollView(
               slivers: [
@@ -59,7 +65,7 @@ class _DetailsScreenState extends State<DetailsScreen> {
     if (s.hasError) {
       return [
         SliverToBoxAdapter(
-          child: ErrorView(error: s.error!, onRetry: () => setState(() { details = _load(); })),
+          child: ErrorView(error: s.error!, onRetry: _retry),
         ),
       ];
     }
@@ -138,7 +144,7 @@ class _Header extends StatelessWidget {
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    Art(banner, alignment: Alignment.topCenter, preview: item['cover_url'] as String?),
+                    Art(banner, alignment: Alignment.topCenter, preview: item['cover_url'] as String?, cacheWidth: 900),
                     const DecoratedBox(
                       decoration: BoxDecoration(
                         gradient: LinearGradient(
@@ -162,7 +168,7 @@ class _Header extends StatelessWidget {
                   children: [
                     ClipRRect(
                       borderRadius: BorderRadius.circular(14),
-                      child: SizedBox(width: 112, height: 164, child: Art(item['cover_url'] as String?)),
+                      child: SizedBox(width: 112, height: 164, child: Art(item['cover_url'] as String?, cacheWidth: 240)),
                     ),
                     const SizedBox(width: 14),
                     Expanded(
@@ -176,7 +182,30 @@ class _Header extends StatelessWidget {
         ),
         Padding(
           padding: const EdgeInsets.fromLTRB(pagePad, 16, pagePad, 16),
-          child: Wrap(spacing: 8, runSpacing: 8, children: [for (final c in chips) Chip2(c)]),
+          child: Wrap(spacing: 8, runSpacing: 8, children: [
+            for (final c in chips) Chip2(c),
+            for (final g in (item['genres'] as List<dynamic>? ?? const []).cast<String>())
+              Tappable(
+                focusRadius: 8,
+                onTap: () => openCategory(
+                  context,
+                  CategorySpec(
+                    title: g,
+                    scope: isCinema(item) ? (isMovie(item) ? 1 : 2) : 0,
+                    genre: g,
+                  ),
+                ),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: surface,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: divider),
+                  ),
+                  child: Text(g, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                ),
+              ),
+          ]),
         ),
       ],
     );

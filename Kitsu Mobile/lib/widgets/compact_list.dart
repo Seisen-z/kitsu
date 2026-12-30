@@ -8,12 +8,23 @@ import 'ui.dart';
 
 /// Two lists side by side, each a stack of small cards.
 class TwoColumn extends StatelessWidget {
-  const TwoColumn({super.key, required this.leftTitle, required this.left, required this.rightTitle, required this.right, this.rows = 5});
+  const TwoColumn({
+    super.key,
+    required this.leftTitle,
+    required this.left,
+    required this.rightTitle,
+    required this.right,
+    this.onLeftSeeAll,
+    this.onRightSeeAll,
+    this.rows = 5,
+  });
 
   final String leftTitle;
   final List<dynamic> left;
   final String rightTitle;
   final List<dynamic> right;
+  final VoidCallback? onLeftSeeAll;
+  final VoidCallback? onRightSeeAll;
   final int rows;
 
   @override
@@ -22,28 +33,41 @@ class TwoColumn extends StatelessWidget {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Expanded(child: _Column(title: leftTitle, items: left, rows: rows)),
+            Expanded(child: _Column(title: leftTitle, items: left, rows: rows, onSeeAll: onLeftSeeAll)),
             const SizedBox(width: 12),
-            Expanded(child: _Column(title: rightTitle, items: right, rows: rows)),
+            Expanded(child: _Column(title: rightTitle, items: right, rows: rows, onSeeAll: onRightSeeAll)),
           ],
         ),
       );
 }
 
 class _Column extends StatelessWidget {
-  const _Column({required this.title, required this.items, required this.rows});
+  const _Column({required this.title, required this.items, required this.rows, this.onSeeAll});
 
   final String title;
   final List<dynamic> items;
   final int rows;
+  final VoidCallback? onSeeAll;
 
   @override
   Widget build(BuildContext context) => Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(0, 28, 0, 8),
-            child: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: sectionStyle),
+            padding: const EdgeInsets.fromLTRB(0, 24, 0, 8),
+            child: Row(
+              children: [
+                Expanded(child: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: sectionStyle)),
+                if (onSeeAll != null)
+                  Tappable(
+                    onTap: onSeeAll,
+                    child: const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                      child: Text('See all', style: TextStyle(color: accent, fontSize: 13, fontWeight: FontWeight.w600)),
+                    ),
+                  ),
+              ],
+            ),
           ),
           for (final it in items.take(rows)) CompactCard(item: it as Json),
         ],
@@ -67,7 +91,7 @@ class CompactCard extends StatelessWidget {
           children: [
             ClipRRect(
               borderRadius: BorderRadius.circular(8),
-              child: SizedBox(width: 46, height: 66, child: Art(item['cover_url'] as String?)),
+              child: SizedBox(width: 46, height: 66, child: Art(item['cover_url'] as String?, cacheWidth: 140)),
             ),
             const SizedBox(width: 10),
             Expanded(

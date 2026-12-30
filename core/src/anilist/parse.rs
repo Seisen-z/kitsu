@@ -2,7 +2,7 @@
 
 use crate::error::{CoreError, ErrorKind, Result};
 use crate::model::{
-    Airing, AiringItem, AnimeDetails, AnimeSummary, EpisodeInfo, ExternalLink, HomeFeed, Related, TitlePage,
+    Airing, AiringItem, AnimeDetails, AnimeSummary, CategoryShelf, EpisodeInfo, ExternalLink, HomeFeed, Related, TitlePage,
 };
 use serde_json::Value;
 
@@ -80,11 +80,38 @@ pub fn home_feed(data: &Value, season_label: String) -> Result<HomeFeed> {
         // The carousel needs art. Shows without a banner are left out.
         spotlight: summaries_in(&data["spotlight"])?.into_iter().filter(|a| a.banner_url.is_some()).collect(),
         popular: summaries_in(&data["popular"])?,
+        trending: summaries_in(&data["trending"])?,
+        top_rated: summaries_in(&data["top_rated"])?,
+        movies: summaries_in(&data["movies"])?,
+        upcoming: summaries_in(&data["upcoming"])?,
         this_season: summaries_in(&data["season"])?,
         season_label,
         recently_updated: summaries_in(&data["updated"])?,
         latest_episodes: airing_in(&data["latest"])?,
     })
+}
+
+pub fn category_shelves(data: &Value) -> Result<Vec<CategoryShelf>> {
+    const SPECS: &[(&str, &str, &str, &str)] = &[
+        ("action", "Action", "genre", "Action"),
+        ("fantasy", "Fantasy", "genre", "Fantasy"),
+        ("isekai", "Isekai", "tag", "Isekai"),
+        ("romance", "Romance", "genre", "Romance"),
+        ("comedy", "Comedy", "genre", "Comedy"),
+        ("sci_fi", "Sci-Fi", "genre", "Sci-Fi"),
+        ("adventure", "Adventure", "genre", "Adventure"),
+        ("thriller", "Thriller", "genre", "Thriller"),
+        ("slice_of_life", "Slice of Life", "genre", "Slice of Life"),
+        ("shounen", "Shounen", "tag", "Shounen"),
+    ];
+    let mut shelves = Vec::with_capacity(SPECS.len());
+    for &(id, title, kind, value) in SPECS {
+        let items = summaries_in(&data[id])?;
+        if !items.is_empty() {
+            shelves.push(CategoryShelf { id: id.into(), title: title.into(), kind: kind.into(), value: value.into(), items });
+        }
+    }
+    Ok(shelves)
 }
 
 pub fn details(data: &Value) -> Result<AnimeDetails> {

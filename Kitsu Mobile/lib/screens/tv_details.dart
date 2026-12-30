@@ -9,6 +9,7 @@ import '../widgets/download_button.dart';
 import '../widgets/shelf.dart';
 import '../widgets/state.dart';
 import '../widgets/ui.dart';
+import 'category.dart';
 import 'credit.dart';
 
 /// How many episodes one group holds when a show is long.
@@ -121,6 +122,7 @@ class _TvDetailsState extends State<TvDetails> {
           _header(context),
           if (widget.error != null) ErrorView(error: widget.error!, onRetry: widget.onRetry),
           if (!isMovie(item) && widget.error == null) ..._episodeRows(),
+          _genres(context),
           if (d != null) _people(d),
           Shelf(title: 'Related', items: related),
           Shelf(title: 'You may also like', items: recs),
@@ -148,7 +150,7 @@ class _TvDetailsState extends State<TvDetails> {
           bottom: 0,
           width: 640,
           child: Stack(fit: StackFit.expand, children: [
-            Art(art, alignment: Alignment.topCenter, preview: item['cover_url'] as String?),
+            Art(art, alignment: Alignment.topCenter, preview: item['cover_url'] as String?, cacheWidth: 960),
             const DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(stops: [0, 0.6], colors: [bg, Color(0x330E0E0E)]))),
             const DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, stops: [0.45, 1], colors: [Color(0x000E0E0E), bg]))),
           ]),
@@ -253,6 +255,37 @@ class _TvDetailsState extends State<TvDetails> {
         ),
       ),
     ];
+  }
+
+  Widget _genres(BuildContext context) {
+    final genres = (item['genres'] as List<dynamic>? ?? const []).cast<String>();
+    if (genres.isEmpty) return const SizedBox.shrink();
+    final scope = cinema ? (isMovie(item) ? 1 : 2) : 0;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const SectionTitle('Genres'),
+      SizedBox(
+        height: 44,
+        child: ListView.builder(
+          scrollDirection: Axis.horizontal,
+          clipBehavior: Clip.none,
+          padding: const EdgeInsets.symmetric(horizontal: pagePad, vertical: 2),
+          itemCount: genres.length,
+          itemBuilder: (context, i) => Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: Tappable(
+              focusRadius: 10,
+              onTap: () => openCategory(context, CategorySpec(title: genres[i], scope: scope, genre: genres[i])),
+              child: Container(
+                alignment: Alignment.center,
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                decoration: BoxDecoration(color: surface, borderRadius: BorderRadius.circular(10), border: Border.all(color: divider)),
+                child: Text(genres[i], style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ]);
   }
 
   Widget _people(Json d) {

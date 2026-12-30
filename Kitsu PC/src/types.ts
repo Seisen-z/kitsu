@@ -86,10 +86,22 @@ export interface AnimeDetails {
 export interface HomeFeed {
   spotlight: AnimeSummary[];
   popular: AnimeSummary[];
+  trending: AnimeSummary[];
+  top_rated: AnimeSummary[];
+  movies: AnimeSummary[];
+  upcoming: AnimeSummary[];
   this_season: AnimeSummary[];
   season_label: string;
   recently_updated: AnimeSummary[];
   latest_episodes: AiringItem[];
+}
+
+export interface CategoryShelf {
+  id: string;
+  title: string;
+  kind: "genre" | "tag";
+  value: string;
+  items: AnimeSummary[];
 }
 
 export interface Span {
@@ -182,6 +194,8 @@ export interface Filters {
   season: string | null;
   year: number | null;
   genre: string | null;
+  tag?: string | null;
+  status?: string | null;
   format: string | null;
   sort: Sort | null;
 }

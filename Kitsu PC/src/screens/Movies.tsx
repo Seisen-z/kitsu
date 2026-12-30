@@ -1,6 +1,7 @@
 import { SearchCenter } from "../components/SearchCenter";
 import { useState } from "react";
 import { api } from "../api";
+import { CategoryStrip } from "../components/Carousel";
 import { PosterCard, PosterGrid, PosterSkeletons } from "../components/PosterCard";
 import { Empty, ErrorLine, PageHeader, Segmented } from "../components/ui";
 import { usePaged } from "../hooks";
@@ -14,21 +15,35 @@ const MODES: { id: Mode; label: string }[] = [
   { id: "Newest", label: "Newest" },
 ];
 
+const GENRES = [
+  "Action", "Adventure", "Comedy", "Drama", "Fantasy", "Romance", "Sci-Fi",
+  "Slice of Life", "Supernatural", "Mystery", "Psychological", "Thriller", "Music", "Mecha",
+];
+
 export function Movies() {
   const nav = useNav();
   const [mode, setMode] = useState<Mode>("Popularity");
+  const [genre, setGenre] = useState<string | null>(null);
   const list = usePaged(
-    (p) => api.search({ query: "", season: null, year: null, genre: null, format: "MOVIE", sort: mode as Sort }, p),
-    [mode],
+    (p) => api.search({ query: "", season: null, year: null, genre, format: "MOVIE", sort: mode as Sort }, p),
+    [mode, genre],
     24,
   );
 
   return (
     <div className="p-8">
       <div className="mb-6"><SearchCenter scope="animeMovies" /></div>
-      <PageHeader title="Movies" subtitle="Anime films">
+      <PageHeader title={genre ? `${genre} Anime Movies` : "Anime Movies"} subtitle="Feature-length anime films">
         <Segmented label="Sort movies" items={MODES} value={mode} onChange={setMode} />
       </PageHeader>
+      <div className="mt-5">
+        <CategoryStrip
+          label="Anime movie genres"
+          items={[{ id: "", label: "All genres" }, ...GENRES.map((g) => ({ id: g, label: g }))]}
+          active={genre ?? ""}
+          onPick={(id) => setGenre(id || null)}
+        />
+      </div>
       <div className="mt-6">
         {list.items.length === 0 && list.loading ? (
           <PosterSkeletons count={18} dense />

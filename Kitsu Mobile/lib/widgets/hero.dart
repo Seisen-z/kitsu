@@ -121,10 +121,10 @@ class _Slide extends StatelessWidget {
         if (isTv)
           AnimatedSwitcher(
             duration: const Duration(milliseconds: 260),
-            child: SizedBox.expand(key: ValueKey(item['id']), child: Art(art, alignment: Alignment.topCenter, preview: item['cover_url'] as String?)),
+            child: SizedBox.expand(key: ValueKey(item['id']), child: Art(art, alignment: Alignment.topCenter, preview: item['cover_url'] as String?, cacheWidth: 1280)),
           )
         else
-          Art(art, alignment: Alignment.topCenter, preview: item['cover_url'] as String?),
+          Art(art, alignment: Alignment.topCenter, preview: item['cover_url'] as String?, cacheWidth: 900),
         const DecoratedBox(
           decoration: BoxDecoration(
             gradient: LinearGradient(

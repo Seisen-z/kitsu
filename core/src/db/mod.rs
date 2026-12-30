@@ -56,7 +56,10 @@ pub(crate) fn storage(e: impl Display) -> CoreError {
 impl Db {
     /// Opens `kitsu.db` at `path`, creating it if needed.
     pub fn open(path: &Path) -> Result<Self> {
-        Self::init(Connection::open(path).map_err(storage)?)
+        let conn = Connection::open(path).map_err(storage)?;
+        // WAL mode keeps concurrent cache writes and UI reads snappy on both SSDs and mobile flash.
+        let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;");
+        Self::init(conn)
     }
 
     pub fn in_memory() -> Result<Self> {

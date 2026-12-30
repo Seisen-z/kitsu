@@ -1,7 +1,7 @@
 // Every call goes to the Rust core. No logic lives here.
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  AiringItem, AnimeDetails, AnimeSummary, Candidate, ContinueItem, CoreError, Filters,
+  AiringItem, AnimeDetails, AnimeSummary, Candidate, CategoryShelf, ContinueItem, CoreError, Filters,
   CinemaKind, DownloadItem, CinemaOrder, HomeFeed, ImportReport, Progress, SkipTimes, SubTrack, CuePage, StreamHandle, TitlePage, WatchEntry, WatchStatus,
 } from "./types";
 
@@ -35,7 +35,19 @@ export function cached(url: string | null | undefined): string | null | undefine
 
 export const api = {
   search: (f: Filters, page: number) =>
-    memo(`search:${JSON.stringify([f, page])}`, () => invoke<AnimeSummary[]>("search", { query: f.query, season: f.season, year: f.year, genre: f.genre, format: f.format, sort: f.sort, page })),
+    memo(`search:${JSON.stringify([f, page])}`, () =>
+      invoke<AnimeSummary[]>("search", {
+        query: f.query,
+        season: f.season,
+        year: f.year,
+        genre: f.genre,
+        tag: f.tag ?? null,
+        status: f.status ?? null,
+        format: f.format,
+        sort: f.sort,
+        page,
+      }),
+    ),
   cinemaCatalog: (kind: CinemaKind, order: CinemaOrder, genre: string | null, search: string | null, page: number) => {
     // Pages are remembered for a few minutes, so coming back to a screen is instant.
     const key = JSON.stringify([kind, order, genre, search, page]);
@@ -50,6 +62,7 @@ export const api = {
   popular: (page: number) => memo(`popular:${page}`, () => invoke<AnimeSummary[]>("popular", { page })),
   airingThisWeek: (page: number) => memo(`airweek:${page}`, () => invoke<AiringItem[]>("airing_this_week", { page })),
   homeFeed: () => memo("home", () => invoke<HomeFeed>("home_feed")),
+  animeCategories: () => memo("anime_categories", () => invoke<CategoryShelf[]>("anime_categories")),
   latestEpisodes: (page: number) => memo(`latest:${page}`, () => invoke<AiringItem[]>("latest_episodes", { page })),
   randomAnime: () => invoke<AnimeSummary>("random_anime"),
   airingSchedule: () => memo("schedule", () => invoke<AiringItem[]>("airing_schedule")),

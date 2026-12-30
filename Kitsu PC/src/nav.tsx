@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, type ReactNode } from "react";
-import type { AnimeSummary } from "./types";
+import type { AnimeSummary, Sort } from "./types";
 
 export type Route =
   | { name: "home" }
@@ -7,8 +7,8 @@ export type Route =
   | { name: "watchlist" }
   | { name: "downloads" }
   | { name: "movies" }
-  | { name: "cinema"; kind: "Movie" | "Series" }
-  | { name: "discover" }
+  | { name: "cinema"; kind: "Movie" | "Series"; genre?: string | null }
+  | { name: "discover"; genre?: string | null; tag?: string | null; format?: string | null; status?: string | null; sort?: Sort | null; title?: string }
   | { name: "latest" }
   | { name: "random" }
   | { name: "schedule" }

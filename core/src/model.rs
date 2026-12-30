@@ -100,10 +100,29 @@ pub struct Related {
 pub struct HomeFeed {
     pub spotlight: Vec<AnimeSummary>,
     pub popular: Vec<AnimeSummary>,
+    #[serde(default)]
+    pub trending: Vec<AnimeSummary>,
+    #[serde(default)]
+    pub top_rated: Vec<AnimeSummary>,
+    #[serde(default)]
+    pub movies: Vec<AnimeSummary>,
+    #[serde(default)]
+    pub upcoming: Vec<AnimeSummary>,
     pub this_season: Vec<AnimeSummary>,
     pub season_label: String,
     pub recently_updated: Vec<AnimeSummary>,
     pub latest_episodes: Vec<AiringItem>,
+}
+
+/// One curated category row (e.g. Action, Isekai, Shounen) with its filter target for "See all".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CategoryShelf {
+    pub id: String,
+    pub title: String,
+    /// Filter dimension: "genre" or "tag".
+    pub kind: String,
+    pub value: String,
+    pub items: Vec<AnimeSummary>,
 }
 
 /// How a list of shows is ordered.

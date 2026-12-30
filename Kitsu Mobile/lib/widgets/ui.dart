@@ -160,7 +160,7 @@ String? previewOf(String? url) {
 /// Remote art that shows a blurred small copy until the full picture has arrived, then fades it in. Falls back to
 /// a flat block when missing or broken.
 class Art extends StatefulWidget {
-  const Art(this.url, {super.key, this.alignment = Alignment.center, this.fallback, this.preview});
+  const Art(this.url, {super.key, this.alignment = Alignment.center, this.fallback, this.preview, this.cacheWidth});
 
   final String? url;
   /// Shown when `url` is missing or fails, such as the show's banner behind an episode thumbnail.
@@ -168,6 +168,8 @@ class Art extends StatefulWidget {
   /// Another picture of the same title, for the blurred stand-in when `url` has no small copy.
   final String? preview;
   final Alignment alignment;
+  /// Caps decoded bitmap width in GPU memory so long category pages stay fast on phones and low-RAM TVs.
+  final int? cacheWidth;
 
   @override
   State<Art> createState() => _ArtState();
@@ -179,7 +181,7 @@ class _ArtState extends State<Art> {
 
   Widget missing() => widget.fallback == null
       ? const ColoredBox(color: field)
-      : Art(widget.fallback, alignment: widget.alignment, preview: widget.preview);
+      : Art(widget.fallback, alignment: widget.alignment, preview: widget.preview, cacheWidth: widget.cacheWidth);
 
   @override
   Widget build(BuildContext context) {
@@ -190,6 +192,7 @@ class _ArtState extends State<Art> {
       cachedImage(url),
       fit: BoxFit.cover,
       alignment: widget.alignment,
+      cacheWidth: widget.cacheWidth,
       filterQuality: FilterQuality.medium,
       frameBuilder: (_, child, frame, sync) {
         if (sync) return child;

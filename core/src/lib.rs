@@ -28,7 +28,7 @@ pub use app::App;
 pub use anilist::{AniList, CachedTransport, SearchFilters};
 pub use db::{Db, ImportReport, SharedDb};
 pub use error::{CoreError, ErrorKind};
-pub use cinema::{is_cinema, Cinema, Kind as CinemaKind, Order as CinemaOrder};
+pub use cinema::{is_cinema, CachedJsonSource, Cinema, HttpJson, Kind as CinemaKind, Order as CinemaOrder};
 pub use consumet::ConsumetProvider;
 pub use hls::HlsProvider;
 pub use stremio_http::StremioHttpProvider;

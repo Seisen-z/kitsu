@@ -2,6 +2,8 @@
 //! (a free IMDb-based catalog). Ids are mapped into a range AniList never uses, so the
 //! watchlist and watch history can hold both kinds side by side.
 
+use crate::anilist::unix_now;
+use crate::db::SharedDb;
 use crate::error::{CoreError, ErrorKind, Result};
 use crate::model::{Airing, AnimeDetails, AnimeSummary, EpisodeInfo, TitlePage};
 use serde_json::Value;
@@ -124,6 +126,47 @@ impl JsonSource for HttpJson {
     }
 }
 
+/// Serves Cinemeta and Wikidata replies from SQLite while fresh, and falls back to saved data offline.
+pub struct CachedJsonSource<S: JsonSource = HttpJson> {
+    inner: S,
+    db: SharedDb,
+    ttl_s: i64,
+    clock: fn() -> i64,
+}
+
+impl<S: JsonSource> CachedJsonSource<S> {
+    pub fn new(inner: S, db: SharedDb, ttl_s: i64) -> Self {
+        Self { inner, db, ttl_s, clock: unix_now }
+    }
+}
+
+impl<S: JsonSource> JsonSource for CachedJsonSource<S> {
+    async fn get(&self, url: &str) -> Result<Value> {
+        let key = format!("cinema:{url}");
+        let now = (self.clock)();
+        let cached = self.db.lock().unwrap_or_else(|e| e.into_inner()).cache_get(&key)?;
+        let parse = |s: &str| serde_json::from_str::<Value>(s).ok();
+
+        if let Some(c) = &cached {
+            if now - c.fetched_at < self.ttl_s {
+                if let Some(v) = parse(&c.value) {
+                    return Ok(v);
+                }
+            }
+        }
+        match self.inner.get(url).await {
+            Ok(v) => {
+                let _ = self.db.lock().unwrap_or_else(|e| e.into_inner()).cache_put(&key, &v.to_string(), now);
+                Ok(v)
+            }
+            Err(e) if matches!(e.kind, ErrorKind::Network | ErrorKind::RateLimited) => {
+                cached.and_then(|c| parse(&c.value)).ok_or(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
 /// reqwest hides the real reason behind "error decoding response body"; walk down to it.
 fn cause(e: &dyn std::error::Error) -> String {
     let mut last = e.to_string();
@@ -147,6 +190,12 @@ impl Cinema<HttpJson> {
     }
 }
 
+impl Cinema<CachedJsonSource<HttpJson>> {
+    pub fn with_cache(db: SharedDb, ttl_s: i64) -> Self {
+        Self { source: CachedJsonSource::new(HttpJson::new(), db, ttl_s), kinds: Default::default() }
+    }
+}
+
 impl Default for Cinema<HttpJson> {
     fn default() -> Self {
         Self::new()
@@ -161,6 +210,23 @@ impl<S: JsonSource> Cinema<S> {
     /// One page of titles. `search` overrides the order.
     pub async fn catalog(&self, kind: Kind, order: Order, genre: Option<&str>, search: Option<&str>, page: u32) -> Result<Vec<AnimeSummary>> {
         let mut extra = Vec::new();
+        let mut sort_newest_local = false;
+        let genre = genre.map(str::trim).filter(|g| !g.is_empty());
+        let is_year_genre = genre.is_some_and(|g| g.len() == 4 && g.bytes().all(|b| b.is_ascii_digit()));
+        // Cinemeta's `year` catalog only accepts 4-digit years as `genre`, not genre names like "Action".
+        // When filtering by a real genre with `Newest`, query `top` for that genre and sort newest-first locally.
+        // Conversely, passing a 4-digit year with any order queries the `year` catalog directly.
+        let effective_catalog = if search.map(str::trim).is_some_and(|q| !q.is_empty()) {
+            order.catalog()
+        } else if is_year_genre {
+            "year"
+        } else if order == Order::Newest && genre.is_some() {
+            sort_newest_local = true;
+            "top"
+        } else {
+            order.catalog()
+        };
+
         if let Some(q) = search.map(str::trim).filter(|q| !q.is_empty()) {
             extra.push(format!("search={}", encode(q)));
         } else {
@@ -173,9 +239,12 @@ impl<S: JsonSource> Cinema<S> {
             }
         }
         let tail = if extra.is_empty() { String::new() } else { format!("/{}", extra.join("&")) };
-        let url = format!("{CATALOG}/catalog/{}/{}{tail}.json", kind.path(), order.catalog());
+        let url = format!("{CATALOG}/catalog/{}/{effective_catalog}{tail}.json", kind.path());
         let body = self.source.get(&url).await?;
-        let found: Vec<AnimeSummary> = body["metas"].as_array().into_iter().flatten().filter_map(|m| summary(m, kind)).collect();
+        let mut found: Vec<AnimeSummary> = body["metas"].as_array().into_iter().flatten().filter_map(|m| summary(m, kind)).collect();
+        if sort_newest_local {
+            found.sort_by(|a, b| b.year.unwrap_or(0).cmp(&a.year.unwrap_or(0)));
+        }
         let mut known = self.kinds.lock().unwrap_or_else(|e| e.into_inner());
         for a in &found {
             known.insert(a.id, kind);
@@ -486,6 +555,23 @@ mod tests {
         let c = fake(vec![Ok(json!({ "metas": [] }))]);
         c.catalog(Kind::Movie, Order::Newest, Some("Drama"), Some("blade runner"), 2).await.unwrap();
         assert_eq!(c.source.seen.lock().unwrap()[0], format!("{CATALOG}/catalog/movie/year/search=blade%20runner.json"));
+    }
+
+    #[tokio::test]
+    async fn newest_with_genre_uses_top_and_sorts_by_year() {
+        let old = json!({ "id": "tt0000001", "name": "Old", "year": "2010" });
+        let newer = json!({ "id": "tt0000002", "name": "Newer", "year": "2025" });
+        let c = fake(vec![Ok(json!({ "metas": [old, newer] }))]);
+        let list = c.catalog(Kind::Movie, Order::Newest, Some("Action"), None, 1).await.unwrap();
+        assert_eq!(c.source.seen.lock().unwrap()[0], format!("{CATALOG}/catalog/movie/top/genre=Action.json"));
+        assert_eq!(list[0].title, "Newer");
+    }
+
+    #[tokio::test]
+    async fn year_genre_routes_to_year_catalog() {
+        let c = fake(vec![Ok(json!({ "metas": [] }))]);
+        c.catalog(Kind::Movie, Order::Popular, Some("2025"), None, 1).await.unwrap();
+        assert_eq!(c.source.seen.lock().unwrap()[0], format!("{CATALOG}/catalog/movie/year/genre=2025.json"));
     }
 
     #[tokio::test]

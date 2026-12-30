@@ -7,6 +7,34 @@ import 'src/rust/api.dart' as core;
 Future<dynamic> ask(String command, [Map<String, dynamic> args = const {}]) async =>
     jsonDecode(await core.call(command: command, args: jsonEncode(args)));
 
+final _memo = <String, ({DateTime at, Future<dynamic> value})>{};
+
+/// Like [ask], but remembers successful replies in memory for [ttl] and shares in-flight requests.
+/// Makes switching tabs, opening categories, and navigating back instant on phones and TVs.
+Future<dynamic> askCached(
+  String command, [
+  Map<String, dynamic> args = const {},
+  Duration ttl = const Duration(minutes: 10),
+]) {
+  final key = '$command:${jsonEncode(args)}';
+  final now = DateTime.now();
+  final hit = _memo[key];
+  if (hit != null && now.difference(hit.at) < ttl) return hit.value;
+  final future = ask(command, args);
+  _memo[key] = (at: now, value: future);
+  future.catchError((_) {
+    if (identical(_memo[key]?.value, future)) _memo.remove(key);
+    return null;
+  });
+  if (_memo.length > 300) _memo.remove(_memo.keys.first);
+  return future;
+}
+
+/// Drops a single cached command entry so retry fetches fresh data.
+void forgetCached(String command, [Map<String, dynamic> args = const {}]) {
+  _memo.remove('$command:${jsonEncode(args)}');
+}
+
 /// Turns any failure into one short sentence. The core reports errors as
 /// `{"kind": "...", "message": "..."}`; only the message is shown.
 String friendly(Object error) {

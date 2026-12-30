@@ -9,6 +9,7 @@ import '../tv.dart';
 import '../widgets/shelf.dart';
 import '../widgets/state.dart';
 import '../widgets/ui.dart';
+import 'category.dart';
 import 'tv_search.dart';
 
 const _scopes = ['Anime', 'Movies', 'TV Shows'];
@@ -39,14 +40,14 @@ class _SearchScreenState extends State<SearchScreen> {
 
   Future<dynamic> _run(String q) {
     if (scope == 0) {
-      return ask('search', {'query': q, 'season': null, 'year': null, 'genre': null, 'format': null, 'sort': 'Popularity', 'page': 1});
+      return askCached('search', {'query': q, 'season': null, 'year': null, 'genre': null, 'tag': null, 'status': null, 'format': null, 'sort': null, 'page': 1});
     }
-    return ask('cinema_catalog', {'kind': scope == 1 ? 'Movie' : 'Series', 'order': 'Popular', 'genre': null, 'search': q, 'page': 1});
+    return askCached('cinema_catalog', {'kind': scope == 1 ? 'Movie' : 'Series', 'order': 'Popular', 'genre': null, 'search': q, 'page': 1});
   }
 
   void _changed(String v) {
     debounce?.cancel();
-    debounce = Timer(const Duration(milliseconds: 400), () => _submit(v));
+    debounce = Timer(const Duration(milliseconds: 350), () => _submit(v));
   }
 
   void _submit(String v) {
@@ -131,7 +132,37 @@ class _SearchScreenState extends State<SearchScreen> {
 
   Widget _body() {
     if (results == null) {
-      return const Center(child: Text('Type a title to search.', style: TextStyle(color: muted)));
+      final cats = categoriesForScope(scope);
+      return SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(pagePad, 12, pagePad, 32 + MediaQuery.paddingOf(context).bottom),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Browse ${_scopes[scope]} categories', style: sectionStyle),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final c in cats)
+                  Tappable(
+                    focusRadius: 10,
+                    onTap: () => openCategory(context, c),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: surface,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: divider),
+                      ),
+                      child: Text(c.title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      );
     }
     return Loader(
       future: results!,
@@ -172,7 +203,7 @@ class TitleRow extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 6),
         child: Row(children: [
-          ClipRRect(borderRadius: BorderRadius.circular(10), child: SizedBox(width: 60, height: 86, child: Art(thumb ?? item['cover_url'] as String?))),
+          ClipRRect(borderRadius: BorderRadius.circular(10), child: SizedBox(width: 60, height: 86, child: Art(thumb ?? item['cover_url'] as String?, cacheWidth: 160))),
           const SizedBox(width: 14),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [

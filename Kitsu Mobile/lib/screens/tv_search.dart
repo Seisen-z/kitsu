@@ -6,6 +6,7 @@ import '../theme.dart';
 import '../widgets/shelf.dart';
 import '../widgets/state.dart';
 import '../widgets/ui.dart';
+import 'category.dart';
 
 const _keys = 'abcdefghijklmnopqrstuvwxyz0123456789';
 const _columns = 6;
@@ -107,7 +108,7 @@ class TvSearch extends StatelessWidget {
               ]),
             ),
             const SizedBox(width: 24),
-            Expanded(child: _results(edge)),
+            Expanded(child: _results(context, edge)),
           ]),
         ),
       ),
@@ -131,8 +132,40 @@ class TvSearch extends StatelessWidget {
         ),
       );
 
-  Widget _results(EdgeInsets edge) {
-    if (results == null) return const Center(child: Text('Choose letters to find a title.', style: TextStyle(color: muted, fontSize: 16)));
+  Widget _results(BuildContext context, EdgeInsets edge) {
+    if (results == null) {
+      final cats = categoriesForScope(scope);
+      return SingleChildScrollView(
+        padding: EdgeInsets.only(left: 6, top: 8, right: edge.right, bottom: edge.bottom + 24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Browse ${scopes[scope]} categories', style: sectionStyle),
+            const SizedBox(height: 14),
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              children: [
+                for (final c in cats)
+                  Tappable(
+                    focusRadius: 10,
+                    onTap: () => openCategory(context, c),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+                      decoration: BoxDecoration(
+                        color: surface,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: divider),
+                      ),
+                      child: Text(c.title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
     const grid = SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: 152, mainAxisExtent: 256, crossAxisSpacing: 4, mainAxisSpacing: 6);
     return Loader(
       future: results!,

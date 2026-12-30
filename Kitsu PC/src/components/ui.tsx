@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes, ReactNode } from "react";
+import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import type { CoreError } from "../types";
 import { Icon, type IconName } from "./Icon";
 
@@ -137,4 +137,154 @@ export function ErrorLine({ error, retry }: { error: CoreError; retry?: () => vo
 
 export function Empty({ children }: { children: ReactNode }) {
   return <p className="text-body-l text-text-muted">{children}</p>;
+}
+
+export interface DropdownOption {
+  value: string;
+  label: string;
+}
+
+export interface DropdownGroup {
+  label?: string;
+  options: DropdownOption[];
+}
+
+interface DropdownProps {
+  label: string;
+  value: string | null;
+  placeholder: string;
+  options?: DropdownOption[];
+  groups?: DropdownGroup[];
+  icon?: IconName;
+  align?: "left" | "right";
+  onChange: (value: string | null) => void;
+}
+
+/** Styled dark dropdown menu replacing native OS `<select>` popups. */
+export function Dropdown({
+  label,
+  value,
+  placeholder,
+  options,
+  groups,
+  icon,
+  align = "left",
+  onChange,
+}: DropdownProps) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+
+  const sections: DropdownGroup[] = groups ?? [{ options: options ?? [] }];
+  const selectedLabel =
+    sections
+      .flatMap((g) => g.options)
+      .find((o) => o.value === value)?.label ?? null;
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (root.current && !root.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const active = value !== null && value !== "";
+
+  return (
+    <div ref={root} className="relative inline-block">
+      <button
+        type="button"
+        aria-label={label}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className={`flex h-10 min-w-[136px] items-center justify-between gap-2.5 rounded-s border px-3.5 text-body transition duration-fast ease-snap active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-accent ${
+          active
+            ? "border-accent/60 bg-selected font-semibold text-text"
+            : open
+              ? "border-border-card bg-selected text-text"
+              : "border-border-card bg-surface text-text-soft hover:bg-field hover:text-text"
+        }`}
+      >
+        <span className="flex min-w-0 items-center gap-2 truncate">
+          {icon && <Icon name={icon} size={15} />}
+          <span className="truncate">{selectedLabel ?? placeholder}</span>
+        </span>
+        <span className={`flex-none text-text-muted transition-transform duration-fast ease-snap ${open ? "rotate-180 text-text" : ""}`}>
+          <Icon name="chevronDown" size={16} />
+        </span>
+      </button>
+
+      {open && (
+        <div
+          role="listbox"
+          aria-label={label}
+          className={`screen-in absolute top-12 z-40 max-h-72 min-w-[200px] overflow-y-auto rounded-m border border-border-card bg-raised p-1.5 shadow-2xl ${
+            align === "right" ? "right-0" : "left-0"
+          }`}
+        >
+          <button
+            type="button"
+            role="option"
+            aria-selected={!active}
+            onClick={() => {
+              onChange(null);
+              setOpen(false);
+            }}
+            className={`flex h-9 w-full items-center justify-between gap-3 rounded-s px-3 text-left text-body transition duration-fast ease-snap ${
+              !active ? "bg-selected font-semibold text-text" : "text-text-muted hover:bg-field hover:text-text"
+            }`}
+          >
+            <span className="truncate">{placeholder}</span>
+            {!active && (
+              <span className="text-accent">
+                <Icon name="check" size={15} />
+              </span>
+            )}
+          </button>
+
+          {sections.map((section, idx) => (
+            <div key={section.label ?? idx} className={section.label ? "mt-1.5 border-t border-divider pt-1.5" : ""}>
+              {section.label && (
+                <div className="px-3 pb-1 pt-0.5 text-caption font-semibold text-text-muted">{section.label}</div>
+              )}
+              {section.options.map((opt) => {
+                const isSelected = value === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    onClick={() => {
+                      onChange(opt.value);
+                      setOpen(false);
+                    }}
+                    className={`flex h-9 w-full items-center justify-between gap-3 rounded-s px-3 text-left text-body transition duration-fast ease-snap ${
+                      isSelected ? "bg-selected font-semibold text-text" : "text-text-soft hover:bg-field hover:text-text"
+                    }`}
+                  >
+                    <span className="truncate">{opt.label}</span>
+                    {isSelected && (
+                      <span className="text-accent">
+                        <Icon name="check" size={15} />
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }

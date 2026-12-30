@@ -11,7 +11,7 @@ pub use time::random_seed;
 pub use transport::{HttpTransport, Transport};
 
 use crate::error::{CoreError, ErrorKind, Result};
-use crate::model::{AiringItem, AnimeDetails, AnimeSummary, HomeFeed, Sort, TitlePage};
+use crate::model::{AiringItem, AnimeDetails, AnimeSummary, CategoryShelf, HomeFeed, Sort, TitlePage};
 use serde_json::{json, Value};
 
 const DAY_SECONDS: i64 = 24 * 60 * 60;
@@ -29,6 +29,10 @@ pub struct SearchFilters {
     pub season: Option<String>,
     pub year: Option<u32>,
     pub genre: Option<String>,
+    /// AniList tag, such as "Isekai" or "Shounen".
+    pub tag: Option<String>,
+    /// AniList status: RELEASING, FINISHED or NOT_YET_RELEASED.
+    pub status: Option<String>,
     /// AniList format: TV, MOVIE, OVA and so on.
     pub format: Option<String>,
     /// Defaults to best match for a query, and popularity without one.
@@ -81,6 +85,8 @@ impl<T: Transport> AniList<T> {
             "season": filters.season,
             "year": filters.year,
             "genre": filters.genre,
+            "tag": filters.tag,
+            "status": filters.status,
             "format": filters.format,
             "sort": [sort],
         });
@@ -151,11 +157,22 @@ impl<T: Transport> AniList<T> {
         parse::home_feed(&data, time::season_label(season, year))
     }
 
+    /// Ten curated genre and tag rows in one request.
+    pub async fn category_shelves(&self) -> Result<Vec<CategoryShelf>> {
+        let data = self.transport.query(&queries::categories(), json!({})).await?;
+        parse::category_shelves(&data)
+    }
+
     /// Any show from the first 40 pages of popular ones. `seed` picks which.
+    /// Falls back to page 1 (typically cached) if AniList rate-limits a fresh page.
     pub async fn random(&self, seed: u64) -> Result<AnimeSummary> {
         let filters = SearchFilters { sort: Some(Sort::Popularity), ..Default::default() };
         let page = (seed % 40) as u32 + 1;
-        let shows = self.search(&filters, page).await?;
+        let shows = match self.search(&filters, page).await {
+            Ok(s) => s,
+            Err(e) if e.kind == ErrorKind::RateLimited && page != 1 => self.search(&filters, 1).await?,
+            Err(e) => return Err(e),
+        };
         let len = shows.len() as u64;
         shows
             .into_iter()

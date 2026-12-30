@@ -209,7 +209,20 @@ export function Details({ id, episode }: { id: number; episode?: number }) {
                 <h1 className="font-display text-display-m font-bold">{s.title}</h1>
                 {s.title_romaji && s.title_romaji !== s.title && <div className="mt-1.5 text-body-l text-text-muted">{s.title_romaji}</div>}
                 <div className="mt-4 flex flex-wrap items-center gap-2">
-                  {s.genres.map((g) => <Chip key={g}>{g}</Chip>)}
+                  {s.genres.map((g) => (
+                    <button
+                      key={g}
+                      type="button"
+                      onClick={() =>
+                        isCinema(s)
+                          ? nav.go({ name: "cinema", kind: s.format === "MOVIE" ? "Movie" : "Series", genre: g })
+                          : nav.go({ name: "discover", genre: g, title: `${g} Anime` })
+                      }
+                      className="transition duration-fast ease-snap hover:opacity-80 active:scale-[0.97]"
+                    >
+                      <Chip>{g}</Chip>
+                    </button>
+                  ))}
                   {s.score !== null && (
                     <span className="ml-1 flex items-center gap-1 text-body-l font-semibold">
                       <Icon name="star" size={16} /> {(s.score / 10).toFixed(1)}

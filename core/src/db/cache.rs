@@ -28,6 +28,13 @@ impl Db {
             .map_err(storage)?;
         Ok(())
     }
+
+    /// Removes cache rows fetched before `cutoff` (unix seconds) so the database stays lean.
+    pub fn cache_prune(&self, cutoff: i64) -> Result<usize> {
+        self.conn
+            .execute("DELETE FROM cache WHERE fetched_at < ?1", params![cutoff])
+            .map_err(storage)
+    }
 }
 
 #[cfg(test)]

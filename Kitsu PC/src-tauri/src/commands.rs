@@ -20,11 +20,13 @@ pub async fn search(
     season: Option<String>,
     year: Option<u32>,
     genre: Option<String>,
+    tag: Option<String>,
+    status: Option<String>,
     format: Option<String>,
     sort: Option<Sort>,
     page: u32,
 ) -> Res<Vec<AnimeSummary>> {
-    let filters = SearchFilters { query, season, year, genre, format, sort };
+    let filters = SearchFilters { query, season, year, genre, tag, status, format, sort };
     state.anilist.search(&filters, page).await
 }
 
@@ -36,6 +38,11 @@ pub async fn popular(state: State<'_, AppState>, page: u32) -> Res<Vec<AnimeSumm
 #[tauri::command]
 pub async fn home_feed(state: State<'_, AppState>) -> Res<HomeFeed> {
     state.anilist.home_feed(state.now()).await
+}
+
+#[tauri::command]
+pub async fn anime_categories(state: State<'_, AppState>) -> Res<Vec<CategoryShelf>> {
+    state.anilist.category_shelves().await
 }
 
 #[tauri::command]

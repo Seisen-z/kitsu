@@ -4,19 +4,21 @@
 use crate::anilist::{random_seed, unix_now, HttpTransport};
 use crate::error::{CoreError, ErrorKind, Result};
 use crate::model::*;
-use crate::{is_cinema, releases, AniList, CachedTransport, Cinema, CinemaKind, CinemaOrder, Db, HlsProvider, Playback, SearchFilters, SharedDb};
+use crate::{is_cinema, releases, AniList, CachedJsonSource, CachedTransport, Cinema, CinemaKind, CinemaOrder, Db, HlsProvider, HttpJson, Playback, SearchFilters, SharedDb};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
 
-/// AniList replies stay fresh for an hour.
+/// AniList and cinema replies stay fresh for an hour.
 const CACHE_TTL_S: i64 = 3600;
+/// Remove cached catalog entries older than 7 days on start.
+const CACHE_PRUNE_AGE_S: i64 = 7 * 24 * 3600;
 
 pub struct App {
     db: SharedDb,
     anilist: AniList<CachedTransport<HttpTransport>>,
-    cinema: Cinema,
+    cinema: Cinema<CachedJsonSource<HttpJson>>,
     playback: Playback,
 }
 
@@ -33,10 +35,13 @@ impl App {
     /// Opens the app's data under `dir`: the database and downloaded videos. Must run inside a tokio runtime.
     pub async fn start(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(|e| CoreError::new(ErrorKind::Storage, format!("Could not create the data folder: {e}")))?;
-        let db = Db::open(&dir.join("kitsu.db"))?.shared();
+        let db = Db::open(&dir.join("kitsu.db"))?;
+        let _ = db.cache_prune(unix_now() - CACHE_PRUNE_AGE_S);
+        let db = db.shared();
         let anilist = AniList::with_transport(CachedTransport::new(HttpTransport::new(), db.clone(), CACHE_TTL_S));
+        let cinema = Cinema::with_cache(db.clone(), CACHE_TTL_S);
         let playback = Playback::start(db.clone(), dir.join("downloads")).await?;
-        Ok(Self { db, anilist, cinema: Cinema::new(), playback })
+        Ok(Self { db, anilist, cinema, playback })
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Db> {
@@ -48,11 +53,21 @@ impl App {
         let now = unix_now();
         match command {
             "search" => {
-                let filters = SearchFilters { query: arg(&args, "query")?, season: arg(&args, "season")?, year: arg(&args, "year")?, genre: arg(&args, "genre")?, format: arg(&args, "format")?, sort: arg(&args, "sort")? };
+                let filters = SearchFilters {
+                    query: arg(&args, "query")?,
+                    season: arg(&args, "season")?,
+                    year: arg(&args, "year")?,
+                    genre: arg(&args, "genre")?,
+                    tag: arg(&args, "tag").unwrap_or(None),
+                    status: arg(&args, "status").unwrap_or(None),
+                    format: arg(&args, "format")?,
+                    sort: arg(&args, "sort")?,
+                };
                 json(self.anilist.search(&filters, arg(&args, "page")?).await?)
             }
             "popular" => json(self.anilist.popular(arg(&args, "page")?).await?),
             "home_feed" => json(self.anilist.home_feed(now).await?),
+            "anime_categories" => json(self.anilist.category_shelves().await?),
             "latest_episodes" => json(self.anilist.latest_episodes(now, arg(&args, "page")?).await?),
             "random_anime" => json(self.anilist.random(random_seed()).await?),
             "airing_schedule" => json(self.anilist.airing_schedule(now, 14).await?),

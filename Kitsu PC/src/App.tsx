@@ -29,8 +29,19 @@ function Screen() {
     case "home": return <Home />;
     case "search": return <Search key={`${route.scope ?? "anime"}-${route.query ?? ""}`} initialQuery={route.query} scope={route.scope} />;
     case "movies": return <Movies />;
-    case "cinema": return <Cinema key={route.kind} kind={route.kind} />;
-    case "discover": return <Discover />;
+    case "cinema": return <Cinema key={`${route.kind}-${route.genre ?? ""}`} kind={route.kind} initialGenre={route.genre ?? null} />;
+    case "discover":
+      return (
+        <Discover
+          key={`${route.genre ?? ""}-${route.tag ?? ""}-${route.format ?? ""}-${route.status ?? ""}-${route.sort ?? ""}`}
+          initialGenre={route.genre ?? null}
+          initialTag={route.tag ?? null}
+          initialFormat={route.format ?? null}
+          initialStatus={route.status ?? null}
+          initialSort={route.sort ?? null}
+          initialTitle={route.title}
+        />
+      );
     case "latest": return <Latest />;
     case "random": return <Random />;
     case "info": return <Info key={route.page} page={route.page} />;
